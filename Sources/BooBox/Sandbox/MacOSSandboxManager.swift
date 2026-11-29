@@ -1367,8 +1367,9 @@ final class MacOSSandboxManager: @unchecked Sendable {
         if access.allowDockerSocket, let dockerSock = resolveHostDockerSocket() {
             env["DOCKER_HOST"] = "unix://\(dockerSock)"
         }
-        // Host secret vault & egress proxy (phantom tokens + Base-URL routes; real secrets NEVER enter sandbox)
-        let proxyEnv = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides).env
+        // Host secret vault & egress proxy (phantom tokens + Base-URL routes + session-local public CA; real secrets NEVER enter sandbox)
+        let caDir = sandbox.homeDir.appendingPathComponent(".boobox-ca", isDirectory: true)
+        let proxyEnv = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides, caDir: caDir).env
         for (k, v) in proxyEnv {
             env[k] = v
         }
@@ -1791,7 +1792,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             (literal "\(realHome)/boo_box/sessions")
             (literal "\(sbplEscape(BooBoxPaths.rootDirURL.path))")
             (literal "\(sbplEscape(sessionsRootURL.path))")
-            (literal "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("run").path))")
             (literal "\(sessionPath)")
             (literal "\(realHome)/Library")
             (literal "\(realHome)/Library/Application Support")
@@ -1811,8 +1811,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             (subpath "\(sessionPath)/workspace")
             (subpath "\(sessionPath)/.home")
             (subpath "\(sessionPath)/.tmp")
-            (literal "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("run/proxy-ca.crt").path))")
-            (literal "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("run/ca-bundle.pem").path))")
             (subpath "\(realHome)/.cargo/bin")
             (subpath "\(realHome)/.rustup")
             (subpath "\(realHome)/.bun/bin")
@@ -1863,6 +1861,7 @@ final class MacOSSandboxManager: @unchecked Sendable {
             (literal "\(sessionPath)/.clone-meta.json")
             (literal "\(zshenvPath)")
             (subpath "\(sessionPath)/.home/.boobox-bin")
+            (subpath "\(sessionPath)/.home/.boobox-ca")
             (subpath "\(sessionPath)/.overlay")
             (subpath "\(realHome)/boo_box/vault")
             (subpath "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("vault").path))")
@@ -2177,7 +2176,8 @@ final class MacOSSandboxManager: @unchecked Sendable {
         // Inject Vault phantom tokens, Base-URL routes, and Selective-MITM CA env vars into `.boobox-env.sh`
         // so already-open shells hot-reload newly imported credentials immediately, and phantom tokens ALWAYS
         // replace plaintext Connection tokens whenever covered by the sidecar proxy!
-        let proxyResult = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides)
+        let caDir = homeDir.appendingPathComponent(".boobox-ca", isDirectory: true)
+        let proxyResult = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides, caDir: caDir)
         let proxyEnv = proxyResult.env
         let phantomVars = proxyResult.phantomEnvVars
         for key in proxyEnv.keys.sorted() {

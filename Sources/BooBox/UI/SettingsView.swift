@@ -441,6 +441,7 @@ private final class SecretsNetworkViewState: ObservableObject {
     @Published var caFingerprint: String?
     @Published var caBusy = false
     @Published var showImportSheet = false
+    @Published var showAdvancedProxy = false
 }
 private struct SecretsNetworkSettingsTab: View {
     @ObservedObject var configManager: BooBoxConfigManager
@@ -455,54 +456,26 @@ private struct SecretsNetworkSettingsTab: View {
                     subtitle: "Keep your real API keys on your Mac while sandboxes only see temporary fake tokens."
                 )
 
-                // 1. Proxy & Internet Access
-                SettingsCard(title: "Proxy & Internet Access") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(state.proxyPort != nil ? mintAccent : Color.secondary.opacity(0.5))
-                                .frame(width: 7, height: 7)
-                            Text(state.proxyPort.map { "Running on 127.0.0.1:\(String($0))" } ?? "Sidecar stopped")
-                                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            Spacer()
-                            Toggle("", isOn: $configManager.config.secretsNetwork.proxyEnabled)
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .labelsHidden()
+                // 1. Internet Access
+                SettingsCard(title: "Internet Access") {
+                    VStack(alignment: .leading, spacing: 11) {
+                        Picker("", selection: $configManager.config.secretsNetwork.egressMode) {
+                            Text("Standard (Recommended)").tag(EgressNetworkMode.full)
+                            Text("Dev Allowlist").tag(EgressNetworkMode.allowlist)
+                            Text("Offline").tag(EgressNetworkMode.offline)
                         }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
 
-                        Divider()
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Outbound Network Policy (macOS Sandboxes)")
-                                .font(.system(size: 12, weight: .medium))
-                            Picker("", selection: $configManager.config.secretsNetwork.egressMode) {
-                                ForEach(EgressNetworkMode.allCases) { mode in
-                                    Text(mode.label).tag(mode)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-
-                            Text(configManager.config.secretsNetwork.egressMode.summary)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        if configManager.config.secretsNetwork.egressMode == .full {
-                            Divider()
-                            SettingsToggleRow(
-                                title: "Strict Seatbelt proxy lock in Full mode",
-                                subtitle: "Denies direct outbound IP sockets so even curl --noproxy '*' must pass through boobox-proxy for audit logging (always enforced in Dev Allowlist and Offline modes).",
-                                isOn: $configManager.config.secretsNetwork.strictProxyRouting
-                            )
-                        }
+                        Text(simpleEgressSummary(for: configManager.config.secretsNetwork.egressMode))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         if configManager.config.secretsNetwork.egressMode == .allowlist {
                             Divider()
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("Custom Allowed Domains (added to built-in LLM + npm/PyPI/crates/Go/GitHub allowlist)")
+                                Text("Extra allowed domains (added to built-in AI APIs, GitHub, npm, PyPI, crates, Go)")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(.secondary)
 
@@ -538,54 +511,84 @@ private struct SecretsNetworkSettingsTab: View {
                                 }
                             }
                         }
-                    }
-                }
 
-                // 2. HTTPS Protection & Local Certificate
-                SettingsCard(title: "HTTPS Protection & Local Certificate") {
-                    VStack(alignment: .leading, spacing: 11) {
-                        SettingsToggleRow(
-                            title: "Swap keys automatically on HTTPS tools (git, npm, curl, AI CLIs)",
-                            subtitle: "Inspects HTTPS only for domains tied to a saved key. All other websites pass through untouched.",
-                            isOn: $configManager.config.secretsNetwork.selectiveMITMEnabled
-                        )
+                        Divider()
 
-                        if configManager.config.secretsNetwork.selectiveMITMEnabled {
-                            Divider()
-                            HStack(alignment: .top, spacing: 10) {
-                                Circle()
-                                    .fill(state.keychainCATrusted ? mintAccent : Color.orange)
-                                    .frame(width: 7, height: 7)
-                                    .padding(.top, 4)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(state.keychainCATrusted
-                                         ? "Local certificate trusted (all Mac & Linux CLIs covered)"
-                                         : "Active for git, npm, Node, Bun, Python, curl & Linux VMs")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Text(state.keychainCATrusted
-                                         ? "Mac Go CLIs (gh, fly, stripe, supabase) are protected with fake tokens too."
-                                         : "Optional: trust this Mac's local certificate once (Touch ID, no sudo) to also protect gh, fly, stripe, and supabase on Mac.")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    if let fp = state.caFingerprint, !fp.isEmpty {
-                                        Text("CA SHA-256: \(fp.prefix(16))…\(fp.suffix(8))")
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                    }
+                        // Optional Mac Go CLI local cert row
+                        HStack(alignment: .top, spacing: 10) {
+                            Circle()
+                                .fill(state.keychainCATrusted ? mintAccent : Color.secondary.opacity(0.45))
+                                .frame(width: 7, height: 7)
+                                .padding(.top, 4)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(state.keychainCATrusted
+                                     ? "Mac Go CLIs protected (gh, fly, stripe, supabase)"
+                                     : "Optional: Protect Mac Go CLIs (gh, fly, stripe, supabase)")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text(state.keychainCATrusted
+                                     ? "Local proxy certificate is trusted in Login Keychain. Removable anytime."
+                                     : "git, npm, Node, Bun, Python, curl, and Linux VMs already work automatically. Trust the local cert once (Touch ID) to cover Go CLIs on Mac too.")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            if state.keychainCATrusted {
+                                Button("Remove Cert") { removeLocalCAFromKeychain() }
+                                    .controlSize(.small)
+                                    .disabled(state.caBusy)
+                            } else {
+                                Button("Trust Cert…") { trustLocalCAInKeychain() }
+                                    .controlSize(.small)
+                                    .disabled(state.caBusy || state.proxyPort == nil)
+                            }
+                        }
+
+                        // Collapsible advanced proxy controls
+                        Button {
+                            state.showAdvancedProxy.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: state.showAdvancedProxy ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("Advanced proxy settings")
+                                    .font(.system(size: 11, weight: .medium))
+                                Spacer()
+                                Text(state.proxyPort.map { "Proxy on :\($0)" } ?? "Proxy off")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if state.showAdvancedProxy {
+                            VStack(alignment: .leading, spacing: 10) {
+                                SettingsToggleRow(
+                                    title: "Enable local proxy sidecar (boobox-proxy)",
+                                    subtitle: "Keeps real API keys off sandboxes using fake tokens.",
+                                    isOn: $configManager.config.secretsNetwork.proxyEnabled
+                                )
+                                SettingsToggleRow(
+                                    title: "Swap keys on HTTPS tools (Selective TLS MITM)",
+                                    subtitle: "Intercepts HTTPS only for domains tied to a saved key; all other sites stay passthrough.",
+                                    isOn: $configManager.config.secretsNetwork.selectiveMITMEnabled
+                                )
+                                if configManager.config.secretsNetwork.egressMode == .full {
+                                    SettingsToggleRow(
+                                        title: "Force all sockets through proxy in Standard mode",
+                                        subtitle: "Blocks direct outbound IP sockets so even tools ignoring HTTPS_PROXY are logged.",
+                                        isOn: $configManager.config.secretsNetwork.strictProxyRouting
+                                    )
                                 }
-                                Spacer(minLength: 8)
-                                if state.keychainCATrusted {
-                                    Button("Remove Certificate") { removeLocalCAFromKeychain() }
-                                        .controlSize(.small)
-                                        .disabled(state.caBusy)
-                                } else {
-                                    Button("Trust Certificate…") { trustLocalCAInKeychain() }
-                                        .buttonStyle(.borderedProminent)
-                                        .controlSize(.small)
-                                        .disabled(state.caBusy || state.proxyPort == nil)
+                                if let fp = state.caFingerprint, !fp.isEmpty {
+                                    Text("Local CA SHA-256: \(fp.prefix(16))…\(fp.suffix(8))")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
                                 }
                             }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.03)))
                         }
                     }
                 }
@@ -925,6 +928,14 @@ private struct SecretsNetworkSettingsTab: View {
                     state.statusIsError = true
                 }
             }
+        }
+    }
+
+    private func simpleEgressSummary(for mode: EgressNetworkMode) -> String {
+        switch mode {
+        case .full: "Day-to-day default: download packages and call APIs freely while your real keys and Mac files stay protected."
+        case .allowlist: "Strict mode: only AI APIs, GitHub, package registries, and custom domains below are reachable."
+        case .offline: "Air-gapped: all outbound internet and DNS are blocked."
         }
     }
     private func badgeText(for decision: String) -> String {
@@ -2012,6 +2023,9 @@ private struct GlobalEnvSettingsTab: View {
 private final class SandboxAccessInputState: ObservableObject {
     @Published var newPathText = ""
     @Published var newConfigPathText = ""
+    @Published var showIndividualAgents = false
+    @Published var showHighRiskBridges = false
+    @Published var showAdvancedPaths = false
 }
 
 private struct SandboxAccessSettingsTab: View {
@@ -2041,352 +2055,277 @@ private struct SandboxAccessSettingsTab: View {
         }
     }
 
+    private var allAgentConfigsSharedBinding: Binding<Bool> {
+        Binding(
+            get: {
+                let a = configManager.config.sandboxAccess
+                return a.shareOMPConfig || a.shareClaudeConfig || a.shareCodexConfig || a.shareOpenCodeConfig || a.shareGeminiConfig || a.shareOtherAgentConfigs
+            },
+            set: { enabled in
+                configManager.config.sandboxAccess.shareOMPConfig = enabled
+                configManager.config.sandboxAccess.shareClaudeConfig = enabled
+                configManager.config.sandboxAccess.shareCodexConfig = enabled
+                configManager.config.sandboxAccess.shareOpenCodeConfig = enabled
+                configManager.config.sandboxAccess.shareGeminiConfig = enabled
+                configManager.config.sandboxAccess.shareOtherAgentConfigs = enabled
+            }
+        )
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsHeader(
                     title: "Sandbox Access",
-                    subtitle: "Control which host CLI configs, binaries, and sockets non-private macOS Sandbox sessions can reach. Private VMs always remain air-gapped."
+                    subtitle: "Sandboxes let agents install packages and run tools freely while keeping your real Mac files, repos, and SSH keys locked down."
                 )
 
-                SettingsCard(title: "CLI Tool Configs & Auth (Read-Write)") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Mounted directly into each session's `$HOME` so agent CLIs keep your existing config, models, extensions, and auth with zero re-setup. Tools can edit their own config folders; all other files (`Desktop`, `Documents`, `~/.ssh`, real repos) remain kernel-blocked.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "OMP (~/.omp)",
-                            subtitle: "Shares OMP settings, models, MCP servers, extensions, and auth.",
-                            isOn: $configManager.config.sandboxAccess.shareOMPConfig
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "Claude Code (~/.claude, ~/.claude.json)",
-                            subtitle: "Shares Claude Code settings, skills, MCP servers, and auth.",
-                            isOn: $configManager.config.sandboxAccess.shareClaudeConfig
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "Codex CLI (~/.codex)",
-                            subtitle: "Shares OpenAI Codex CLI config, LSP decisions, and auth.",
-                            isOn: $configManager.config.sandboxAccess.shareCodexConfig
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "OpenCode (~/.config/opencode, ~/.local/share/opencode)",
-                            subtitle: "Shares OpenCode config, themes, plugins, and auth.",
-                            isOn: $configManager.config.sandboxAccess.shareOpenCodeConfig
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "Gemini CLI (~/.gemini)",
-                            subtitle: "Shares Google Gemini CLI settings and OAuth credentials.",
-                            isOn: $configManager.config.sandboxAccess.shareGeminiConfig
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "Other Major Agent Harnesses",
-                            subtitle: "Auto-mounts any installed configs for Cursor, Amp, Pi, Aider, Goose, Factory/Droid, Cline, Augment, Codeium, Kimi, Qwen, and Vibe.",
-                            isOn: $configManager.config.sandboxAccess.shareOtherAgentConfigs
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "GitHub CLI (~/.config/gh)",
-                            subtitle: "Opt-in: exposes host GitHub CLI auth tokens so `gh` commands work inside sandboxes.",
-                            isOn: $configManager.config.sandboxAccess.shareGHConfig
-                        )
-
-                        Divider()
-
-                        Text("Custom Tool Config Folders (Read-Write)")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.secondary)
-
-                        if !riskyConfigPaths.isEmpty {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Sensitive host path granted read-write access")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(Color.orange)
-                                    ForEach(riskyConfigPaths, id: \.path) { item in
-                                        Text("\(item.path) — \(item.warning)")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.orange.opacity(0.11))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75)
-                                    )
-                            )
-                        }
-
-                        if !configManager.config.sandboxAccess.extraConfigPaths.isEmpty {
-                            VStack(spacing: 5) {
-                                ForEach(configManager.config.sandboxAccess.extraConfigPaths, id: \.self) { path in
-                                    let risk = SandboxAccessConfig.riskWarning(for: path)
-                                    HStack(spacing: 8) {
-                                        Image(systemName: risk != nil ? "exclamationmark.triangle.fill" : "folder.badge.gearshape")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(risk != nil ? Color.orange : Color.secondary)
-                                        Text(path)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text("read-write")
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                        Button {
-                                            configManager.config.sandboxAccess.extraConfigPaths.removeAll { $0 == path }
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 22, height: 20)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Remove config folder")
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(Color.primary.opacity(0.04))
-                                    )
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            TextField("~/.my-agent-cli", text: $input.newConfigPathText)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .onSubmit { addConfigPath() }
-                            Button("Add") { addConfigPath() }
-                                .controlSize(.small)
-                                .disabled(input.newConfigPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            Button("Browse…") { pickConfigFolder() }
-                                .controlSize(.small)
-                        }
-
-                        HStack(spacing: 6) {
-                            Text("Quick add:")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                            FlowChipLayout(spacing: 5) {
-                                ForEach(suggestedConfigPaths, id: \.self) { candidate in
-                                    let added = configManager.config.sandboxAccess.extraConfigPaths.contains(candidate)
-                                    Button {
-                                        if !added {
-                                            configManager.config.sandboxAccess.extraConfigPaths.append(candidate)
-                                        }
-                                    } label: {
-                                        Text(added ? "✓ \(candidate)" : "+ \(candidate)")
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(added ? Color(red: 0.25, green: 0.84, blue: 0.72) : .secondary)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2.5)
-                                            .background(Capsule().fill(Color.primary.opacity(0.055)))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                SettingsCard(title: "Default Read-Only Mac Binaries") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Available read-only out of the box in every macOS Sandbox session. Real `$HOME` (`Desktop`, `Documents`, `~/.ssh`, `~/.aws`, Keychain) stays kernel-denied.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        FlowChipLayout(spacing: 5) {
-                            ForEach(builtInToolchains, id: \.self) { label in
-                                Text(label)
-                                    .font(.system(size: 10.5, design: .monospaced))
+                // 1. Day-to-Day Defaults (Simple & Calm)
+                SettingsCard(title: "Day-to-Day Sandbox Defaults") {
+                    VStack(alignment: .leading, spacing: 11) {
+                        HStack(alignment: .top, spacing: 9) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Color(red: 0.25, green: 0.84, blue: 0.72))
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Tools work inside; agents can't break out")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text("Homebrew, Node, Bun, Python, Rust, Go, and git are available read-only. Real repos, Desktop, Documents, ~/.ssh, ~/.aws, and ~/boo_box/vault are blocked by macOS Seatbelt.")
+                                    .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                        }
-                    }
-                }
-
-                SettingsCard(title: "Custom Read-Only Paths & Binaries") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Add custom toolchain or binary folders inside `$HOME` (granted read-only access and appended to sandbox `PATH`). Applies to new & resumed sessions.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-
-                        if !riskyConfiguredPaths.isEmpty {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color.orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Sensitive host path exposed to sandboxed sessions")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(Color.orange)
-                                    ForEach(riskyConfiguredPaths, id: \.path) { item in
-                                        Text("\(item.path) — \(item.warning)")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.orange.opacity(0.11))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75)
-                                    )
-                            )
-                        }
-
-                        if !configManager.config.sandboxAccess.extraReadPaths.isEmpty {
-                            VStack(spacing: 5) {
-                                ForEach(configManager.config.sandboxAccess.extraReadPaths, id: \.self) { path in
-                                    let risk = SandboxAccessConfig.riskWarning(for: path)
-                                    HStack(spacing: 8) {
-                                        Image(systemName: risk != nil ? "exclamationmark.triangle.fill" : "folder")
-                                            .font(.system(size: 11))
-                                            .foregroundStyle(risk != nil ? Color.orange : Color.secondary)
-                                        Text(path)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .lineLimit(1)
-                                        Spacer()
-                                        Text("read-only")
-                                            .font(.system(size: 9.5, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                        Button {
-                                            configManager.config.sandboxAccess.extraReadPaths.removeAll { $0 == path }
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 22, height: 20)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Remove path")
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(Color.primary.opacity(0.04))
-                                    )
-                                }
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            TextField("~/my-tools/bin", text: $input.newPathText)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .onSubmit { addPath() }
-                            Button("Add") { addPath() }
-                                .controlSize(.small)
-                                .disabled(input.newPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            Button("Browse…") { pickExtraFolder() }
-                                .controlSize(.small)
-                        }
-
-                        HStack(spacing: 6) {
-                            Text("Quick add:")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                            FlowChipLayout(spacing: 5) {
-                                ForEach(suggestedExtraPaths, id: \.self) { candidate in
-                                    let added = configManager.config.sandboxAccess.extraReadPaths.contains(candidate)
-                                    Button {
-                                        if !added {
-                                            configManager.config.sandboxAccess.extraReadPaths.append(candidate)
-                                        }
-                                    } label: {
-                                        Text(added ? "✓ \(candidate)" : "+ \(candidate)")
-                                            .font(.system(size: 10, design: .monospaced))
-                                            .foregroundStyle(added ? Color(red: 0.25, green: 0.84, blue: 0.72) : .secondary)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2.5)
-                                            .background(Capsule().fill(Color.primary.opacity(0.055)))
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                SettingsCard(title: "Opt-In Host Integrations (Off by Default)") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.shield.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Color.orange)
-                            Text("Enabling host integrations weakens sandbox isolation. Only turn on what your workflow requires.")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.orange.opacity(0.92))
                         }
 
                         Divider()
 
                         SettingsToggleRow(
-                            title: "Allow Read-Only Host ~/.gitconfig",
-                            subtitle: "Shares your git name, email, and aliases read-only via GIT_CONFIG_GLOBAL (does not expose ~/.git-credentials).",
+                            title: "Keep coding agent logins & settings synced",
+                            subtitle: "Shares installed agent configs (OMP, Claude Code, Codex, OpenCode, Gemini) so you don't re-login in each sandbox.",
+                            isOn: allAgentConfigsSharedBinding
+                        )
+
+                        Button {
+                            input.showIndividualAgents.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: input.showIndividualAgents ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("Choose individual agents")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if input.showIndividualAgents {
+                            VStack(alignment: .leading, spacing: 8) {
+                                SettingsToggleRow(title: "OMP (~/.omp)", subtitle: "Settings, models, MCP servers, and auth.", isOn: $configManager.config.sandboxAccess.shareOMPConfig)
+                                SettingsToggleRow(title: "Claude Code (~/.claude)", subtitle: "Settings, skills, MCP servers, and auth.", isOn: $configManager.config.sandboxAccess.shareClaudeConfig)
+                                SettingsToggleRow(title: "Codex CLI (~/.codex)", subtitle: "Config and auth.", isOn: $configManager.config.sandboxAccess.shareCodexConfig)
+                                SettingsToggleRow(title: "OpenCode (~/.config/opencode)", subtitle: "Config, themes, plugins, and auth.", isOn: $configManager.config.sandboxAccess.shareOpenCodeConfig)
+                                SettingsToggleRow(title: "Gemini CLI (~/.gemini)", subtitle: "Settings and OAuth credentials.", isOn: $configManager.config.sandboxAccess.shareGeminiConfig)
+                                SettingsToggleRow(title: "Other Agent Harnesses", subtitle: "Cursor, Amp, Pi, Aider, Goose, Cline, Kimi, Qwen.", isOn: $configManager.config.sandboxAccess.shareOtherAgentConfigs)
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.03)))
+                        }
+                    }
+                }
+
+                // 2. Host Integration & Local Services
+                SettingsCard(title: "Host Integration & Local Services") {
+                    VStack(alignment: .leading, spacing: 11) {
+                        SettingsToggleRow(
+                            title: "Share git name & email (~/.gitconfig)",
+                            subtitle: "Read-only access to your git author info and aliases (does not expose git credentials).",
                             isOn: $configManager.config.sandboxAccess.allowHostGitConfig
                         )
 
                         Divider()
 
                         SettingsToggleRow(
-                            title: "Allow Host SSH Agent (SSH_AUTH_SOCK)",
-                            subtitle: "Warning: lets sandboxed agents authenticate with loaded ssh-agent keys (e.g. git push/fetch) without reading ~/.ssh key files.",
-                            isOn: $configManager.config.sandboxAccess.allowSSHAgent
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "Allow Host Docker / OrbStack Socket",
-                            subtitle: "High Risk: Docker daemon access can bind-mount host folders and bypass the filesystem sandbox. Enable only for trusted container work.",
-                            isOn: $configManager.config.sandboxAccess.allowDockerSocket
-                        )
-
-                        Divider()
-
-                        SettingsToggleRow(
-                            title: "Block Host localhost Network (127.0.0.1 / ::1)",
-                            subtitle: "Extra hardening: blocks sandboxed agents from reaching local databases or dev services running on your Mac's loopback interface.",
+                            title: "Block local Mac services (localhost)",
+                            subtitle: "Prevent sandboxes from reaching local databases or dev servers running on your Mac's 127.0.0.1.",
                             isOn: $configManager.config.sandboxAccess.blockLocalNetwork
                         )
+
+                        Divider()
+
+                        Button {
+                            input.showHighRiskBridges.toggle()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: input.showHighRiskBridges ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("High-risk host bridges (SSH Agent, Docker, gh CLI)")
+                                    .font(.system(size: 11, weight: .medium))
+                                Spacer()
+                                let activeRisky = (configManager.config.sandboxAccess.allowSSHAgent ? 1 : 0)
+                                    + (configManager.config.sandboxAccess.allowDockerSocket ? 1 : 0)
+                                    + (configManager.config.sandboxAccess.shareGHConfig ? 1 : 0)
+                                if activeRisky > 0 {
+                                    Text("\(activeRisky) enabled")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text("All off")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if input.showHighRiskBridges {
+                            VStack(alignment: .leading, spacing: 10) {
+                                SettingsToggleRow(
+                                    title: "Host SSH Agent (SSH_AUTH_SOCK)",
+                                    subtitle: "Lets sandboxes sign git/SSH requests with loaded ssh-agent keys without reading ~/.ssh files.",
+                                    isOn: $configManager.config.sandboxAccess.allowSSHAgent
+                                )
+                                SettingsToggleRow(
+                                    title: "Host Docker / OrbStack Socket",
+                                    subtitle: "High risk: Docker daemon access can bind-mount host folders and bypass the sandbox.",
+                                    isOn: $configManager.config.sandboxAccess.allowDockerSocket
+                                )
+                                SettingsToggleRow(
+                                    title: "Share Host ~/.config/gh directly",
+                                    subtitle: "Exposes host gh CLI config directly instead of routing through the Secrets Vault.",
+                                    isOn: $configManager.config.sandboxAccess.shareGHConfig
+                                )
+                            }
+                            .padding(10)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.orange.opacity(0.06)))
+                        }
+                    }
+                }
+
+                // 3. Collapsed Advanced: Custom Paths & Built-in Toolchains
+                SettingsCard(title: "Advanced: Custom Paths & Binaries") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            input.showAdvancedPaths.toggle()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: input.showAdvancedPaths ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                Text("Custom read-only binaries & config folders")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Spacer()
+                                let customCount = configManager.config.sandboxAccess.extraReadPaths.count + configManager.config.sandboxAccess.extraConfigPaths.count
+                                Text(customCount > 0 ? "\(customCount) custom" : "Defaults")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if input.showAdvancedPaths {
+                            Divider()
+                            Text("Built-in read-only toolchains:")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            FlowChipLayout(spacing: 5) {
+                                ForEach(builtInToolchains, id: \.self) { label in
+                                    Text(label)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                }
+                            }
+
+                            Divider()
+                            Text("Extra Read-Only Paths & Binaries (added to sandbox PATH)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+
+                            if !riskyConfiguredPaths.isEmpty {
+                                ForEach(riskyConfiguredPaths, id: \.path) { item in
+                                    Text("Warning: \(item.path) — \(item.warning)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+
+                            ForEach(configManager.config.sandboxAccess.extraReadPaths, id: \.self) { path in
+                                HStack(spacing: 8) {
+                                    Text(path)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button {
+                                        configManager.config.sandboxAccess.extraReadPaths.removeAll { $0 == path }
+                                    } label: {
+                                        Image(systemName: "trash").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.04)))
+                            }
+
+                            HStack(spacing: 6) {
+                                TextField("~/my-tools/bin", text: $input.newPathText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .onSubmit { addPath() }
+                                Button("Add") { addPath() }
+                                    .controlSize(.small)
+                                    .disabled(input.newPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                Button("Browse…") { pickExtraFolder() }
+                                    .controlSize(.small)
+                            }
+
+                            Divider()
+                            Text("Extra Read-Write Config Folders")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+
+                            if !riskyConfigPaths.isEmpty {
+                                ForEach(riskyConfigPaths, id: \.path) { item in
+                                    Text("Warning: \(item.path) — \(item.warning)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+
+                            ForEach(configManager.config.sandboxAccess.extraConfigPaths, id: \.self) { path in
+                                HStack(spacing: 8) {
+                                    Text(path)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button {
+                                        configManager.config.sandboxAccess.extraConfigPaths.removeAll { $0 == path }
+                                    } label: {
+                                        Image(systemName: "trash").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(0.04)))
+                            }
+
+                            HStack(spacing: 6) {
+                                TextField("~/.my-agent-cli", text: $input.newConfigPathText)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .onSubmit { addConfigPath() }
+                                Button("Add") { addConfigPath() }
+                                    .controlSize(.small)
+                                    .disabled(input.newConfigPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                Button("Browse…") { pickConfigFolder() }
+                                    .controlSize(.small)
+                            }
+                        }
                     }
                 }
             }

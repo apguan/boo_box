@@ -693,7 +693,8 @@ final class SecretsVaultManager: @unchecked Sendable {
     /// Real secret values NEVER enter sandboxes.
     func sandboxEnvironment(
         for sessionShortID: String,
-        overrides: SandboxOverrideConfig = .default
+        overrides: SandboxOverrideConfig = .default,
+        caDir: URL? = nil
     ) -> (env: [String: String], proxyPort: UInt16?, phantomEnvVars: Set<String>) {
         let effectiveCfg = BooBoxConfigManager.currentSnapshot().applying(overrides: overrides)
         let cfg = effectiveCfg.secretsNetwork
@@ -717,29 +718,27 @@ final class SecretsVaultManager: @unchecked Sendable {
             env["NO_PROXY"] = "localhost,127.0.0.1,::1"
             env["no_proxy"] = "localhost,127.0.0.1,::1"
             env["BOOBOX_EGRESS_MODE"] = cfg.egressMode.rawValue
-            env["NODE_USE_ENV_PROXY"] = "1"
         }
 
-        // Inject env-var CA bundle so curl, git, node, bun (omp/opencode), python3, npm, uv trust Selective MITM
-        // without touching macOS Keychain!
+        // Stage public CA certs inside the sandbox's own `$HOME/.boobox-ca/` (0555/0444) so:
+        // 1. Even already-open persistent `booboxd` tabs with older Seatbelt profiles can read them immediately.
+        // 2. Host `~/boo_box/run/` stays 100% hidden from sandboxes.
         if cfg.selectiveMITMEnabled && !activeSecrets.isEmpty {
-            let bundle = caBundlePath
-            let ca = caCertPath
-            if FileManager.default.fileExists(atPath: bundle) {
-                env["SSL_CERT_FILE"] = bundle
-                env["CURL_CA_BUNDLE"] = bundle
-                env["REQUESTS_CA_BUNDLE"] = bundle
-                env["GIT_SSL_CAINFO"] = bundle
-                env["BUN_TLS_CA_FILE"] = bundle
-                env["CARGO_HTTP_CAINFO"] = bundle
-                env["NPM_CONFIG_CAFILE"] = bundle
+            let (effectiveBundle, effectiveCA) = stagePublicCAFilesIfNeeded(into: caDir)
+            if let effectiveBundle {
+                env["SSL_CERT_FILE"] = effectiveBundle
+                env["CURL_CA_BUNDLE"] = effectiveBundle
+                env["REQUESTS_CA_BUNDLE"] = effectiveBundle
+                env["GIT_SSL_CAINFO"] = effectiveBundle
+                env["BUN_TLS_CA_FILE"] = effectiveBundle
+                env["CARGO_HTTP_CAINFO"] = effectiveBundle
+                env["NPM_CONFIG_CAFILE"] = effectiveBundle
             }
-            if FileManager.default.fileExists(atPath: ca) {
-                env["NODE_EXTRA_CA_CERTS"] = ca
-                env["DENO_CERT"] = ca
+            if let effectiveCA {
+                env["NODE_EXTRA_CA_CERTS"] = effectiveCA
+                env["DENO_CERT"] = effectiveCA
             }
         }
-
         for entry in activeSecrets {
             let envName = entry.envVar.trimmingCharacters(in: .whitespacesAndNewlines)
             let phantom = phantomToken(for: sessionShortID, secretID: entry.id)
@@ -778,6 +777,47 @@ final class SecretsVaultManager: @unchecked Sendable {
         return (env, port, phantomVars)
     }
 
+    /// Copies public `proxy-ca.crt` and `ca-bundle.pem` into `caDir` (inside the sandbox's own `$HOME/.boobox-ca/`),
+    /// skipping rewrites when size & mtime already match so repeated env syncs are ~0.05 ms.
+    private func stagePublicCAFilesIfNeeded(into caDir: URL?) -> (bundlePath: String?, caPath: String?) {
+        let fm = FileManager.default
+        let srcBundle = caBundlePath
+        let srcCA = caCertPath
+        let hasBundle = fm.fileExists(atPath: srcBundle)
+        let hasCA = fm.fileExists(atPath: srcCA)
+
+        guard let caDir else {
+            return (hasBundle ? srcBundle : nil, hasCA ? srcCA : nil)
+        }
+
+        func syncFile(src: String, dstName: String) -> String? {
+            guard fm.fileExists(atPath: src) else { return nil }
+            try? fm.createDirectory(at: caDir, withIntermediateDirectories: true)
+            chmod(caDir.path, 0o755)
+            let dstURL = caDir.appendingPathComponent(dstName)
+            let srcAttrs = try? fm.attributesOfItem(atPath: src)
+            let dstAttrs = try? fm.attributesOfItem(atPath: dstURL.path)
+            let sameSize = (srcAttrs?[.size] as? NSNumber) == (dstAttrs?[.size] as? NSNumber)
+            let sameDate = (srcAttrs?[.modificationDate] as? Date) == (dstAttrs?[.modificationDate] as? Date)
+            if !(sameSize && sameDate && dstAttrs != nil) {
+                chmod(dstURL.path, 0o644)
+                if let data = try? Data(contentsOf: URL(fileURLWithPath: src)) {
+                    try? data.write(to: dstURL, options: .atomic)
+                    if let mdate = srcAttrs?[.modificationDate] as? Date {
+                        try? fm.setAttributes([.modificationDate: mdate], ofItemAtPath: dstURL.path)
+                    }
+                }
+            }
+            chmod(dstURL.path, 0o444)
+            return fm.fileExists(atPath: dstURL.path) ? dstURL.path : nil
+        }
+
+        let outBundle = syncFile(src: srcBundle, dstName: "ca-bundle.pem")
+        let outCA = syncFile(src: srcCA, dstName: "proxy-ca.crt")
+        chmod(caDir.path, 0o555)
+        return (outBundle, outCA)
+    }
+
     /// Computes Private Linux MicroVM proxy environment routed over `vsock:5125` (`127.0.0.1:18080` inside guest).
     /// Because Linux Go/Node/Bun/Python/git/curl all trust `/etc/ssl/certs/ca-certificates.crt`, ALL active Vault
     /// secrets (including `GH_TOKEN`, `NPM_TOKEN`, `FLY_API_TOKEN`, `STRIPE_API_KEY`, LLM keys) work with zero Keychain prompts!
@@ -803,7 +843,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             "NO_PROXY": "localhost,127.0.0.1,::1",
             "no_proxy": "localhost,127.0.0.1,::1",
             "BOOBOX_EGRESS_MODE": cfg.egressMode.rawValue,
-            "NODE_USE_ENV_PROXY": "1",
             "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
             "CURL_CA_BUNDLE": "/etc/ssl/certs/ca-certificates.crt",
             "REQUESTS_CA_BUNDLE": "/etc/ssl/certs/ca-certificates.crt",

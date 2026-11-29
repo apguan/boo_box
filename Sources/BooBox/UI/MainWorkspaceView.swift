@@ -907,6 +907,13 @@ private struct SessionHeaderBar: View {
 
             if session.macSandbox != nil {
                 ChromeIconButton(
+                    systemName: "square.and.arrow.down.on.square",
+                    helpText: "Copy Files or Repo into This Sandbox…",
+                    size: 11.5
+                ) {
+                    store.copyFilesIntoSession(session.id)
+                }
+                ChromeIconButton(
                     systemName: "folder",
                     helpText: "Reveal Session Folder in Finder",
                     size: 11.5

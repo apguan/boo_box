@@ -285,6 +285,7 @@ struct CommandPaletteOverlay: View {
             ("New Session", "Create a new isolated sandbox tab", "plus.square", Color(red: 0.25, green: 0.84, blue: 0.72), "⌘T", { store.newSession(mode: .sandbox) }),
             ("New Scratch Sandbox", "Create an empty scratch macOS sandbox", "sparkles", Color(red: 0.25, green: 0.84, blue: 0.72), nil, { store.newScratchSession() }),
             ("Open Folder in Sandbox…", "Mount or clone a project folder into an isolated sandbox", "folder.badge.plus", Color(red: 0.25, green: 0.84, blue: 0.72), "⇧⌘O", { store.openProjectFolderPicker() }),
+            ("Copy Files or Repo into Sandbox…", "Copy additional files or repos safely into the active sandbox", "square.and.arrow.down.on.square", Color(red: 0.25, green: 0.84, blue: 0.72), nil, { store.copyFilesIntoActiveSession() }),
             ("New Private Linux VM", "Boot an isolated arm64 Linux microVM", "cpu", Color(red: 0.38, green: 0.72, blue: 1.0), "⇧⌘N", { store.newSession(mode: .linuxVM) }),
             ("New Unsandboxed Host Shell", "Open raw macOS shell with host access", "exclamationmark.triangle", Color(red: 1.0, green: 0.42, blue: 0.38), "⌥⌘T", { store.newSession(mode: .rawHost) }),
             ("Configure Active Sandbox…", "Per-sandbox network, secrets, env & resource limits", "slider.horizontal.3", .accentColor, "⌥⌘,", { store.openActiveSandboxConfig() }),

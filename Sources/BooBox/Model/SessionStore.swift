@@ -930,7 +930,8 @@ final class SessionStore: ObservableObject {
         if useDaemon {
             if let existing = reattachPane, existing.alive,
                let attachCmd = DaemonClient.shared.buildAttachCommand(socketPath: existing.socketPath, cwd: cwd) {
-                _ = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides)
+                let caDir = sandbox.homeDir.appendingPathComponent(".boobox-ca", isDirectory: true)
+                _ = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides, caDir: caDir)
                 let opts = SurfaceLaunchOptions(
                     workingDirectory: NSHomeDirectory(),
                     command: attachCmd,
@@ -1165,6 +1166,81 @@ final class SessionStore: ObservableObject {
             }
         }
     }
+    /// Copies one or more user-selected host files or project folders into an existing sandbox's isolated
+    /// workspace (host originals are never touched; runs off-main with APFS `clonefile` when same volume).
+    func copyFilesIntoSession(_ id: UUID) {
+        guard let session = sessions.first(where: { $0.id == id }),
+              let sb = session.macSandbox else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Copy Files or Repo into Sandbox"
+        panel.message = "Selected files or folders will be copied into \(sb.workspaceDir.lastPathComponent)/ inside this sandbox. Your originals on Mac are never modified."
+        panel.prompt = "Copy into Sandbox"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.canCreateDirectories = false
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+
+        let sources = panel.urls
+        let workspaceDir = sb.workspaceDir
+        let realHome = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).resolvingSymlinksInPath().path
+        let booboxRoot = BooBoxPaths.rootDirURL.resolvingSymlinksInPath().path
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager.default
+            var copiedNames: [String] = []
+            var firstError: Error? = nil
+
+            for rawURL in sources {
+                let srcURL = rawURL.resolvingSymlinksInPath()
+                let p = srcURL.path
+                // Refuse dangerous root / home / boo_box recursive copies
+                if p == "/" || p == "/Users" || p == realHome || p == booboxRoot || p.hasPrefix(booboxRoot + "/") {
+                    firstError = NSError(domain: "BooBox.Copy", code: -1, userInfo: [
+                        NSLocalizedDescriptionKey: "Refusing to copy '\(srcURL.lastPathComponent)' (protected system or boo_box root folder)."
+                    ])
+                    continue
+                }
+                let baseName = srcURL.lastPathComponent
+                var dstURL = workspaceDir.appendingPathComponent(baseName)
+                var suffix = 2
+                while fm.fileExists(atPath: dstURL.path) {
+                    let ext = srcURL.pathExtension
+                    let stem = srcURL.deletingPathExtension().lastPathComponent
+                    let candidate = ext.isEmpty ? "\(baseName)-\(suffix)" : "\(stem)-\(suffix).\(ext)"
+                    dstURL = workspaceDir.appendingPathComponent(candidate)
+                    suffix += 1
+                }
+                // Fast zero-copy APFS clonefile first (instant on APFS clones/scratch); clean copyItem fallback on NFS overlay
+                if clonefile(srcURL.path, dstURL.path, 0) == 0 {
+                    copiedNames.append(dstURL.lastPathComponent)
+                } else {
+                    do {
+                        try fm.copyItem(at: srcURL, to: dstURL)
+                        copiedNames.append(dstURL.lastPathComponent)
+                    } catch {
+                        if firstError == nil { firstError = error }
+                    }
+                }
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let err = firstError, copiedNames.isEmpty {
+                    self.presentProjectError(err)
+                } else if !copiedNames.isEmpty {
+                    self.refreshSavedMacSessions()
+                    self.stageView.sync(sessions: self.sessions, selectedSessionID: self.selectedSessionID, focusActive: true)
+                }
+            }
+        }
+    }
+
+    func copyFilesIntoActiveSession() {
+        guard let id = selectedSessionID else { return }
+        copyFilesIntoSession(id)
+    }
+
     func deleteActiveSessionPermanently(_ id: UUID) {
         guard let session = sessions.first(where: { $0.id == id }),
               let sb = session.macSandbox else {
