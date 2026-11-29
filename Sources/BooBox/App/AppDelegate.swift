@@ -43,6 +43,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sessionStore.onOpenSettings = { [weak self] in
             self?.showSettingsWindow()
         }
+        SettingsNavState.shared.onOpenSetupAssistant = { [weak self, weak sessionStore] in
+            self?.settingsWindow?.close()
+            self?.mainWindow?.makeKeyAndOrderFront(nil)
+            sessionStore?.isInitialSetupOpen = true
+        }
         sessionStore.onThemeBackgroundChanged = { [weak self] color in
             self?.mainWindow?.backgroundColor = color
         }
@@ -108,6 +113,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             store.refreshSavedMacSessions()
             store.syncLiveSandboxEnvironments()
+            // Present interactive Setup Assistant automatically on first run (skippable, re-openable anytime)
+            let skipOnboarding = ProcessInfo.processInfo.environment["BOOBOX_SKIP_ONBOARDING"] == "1"
+            let forceStep = ProcessInfo.processInfo.environment["BOOBOX_FORCE_ONBOARDING_STEP"] != nil
+            if (!BooBoxConfigManager.shared.config.general.hasCompletedInitialSetup && !skipOnboarding) || forceStep {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak store] in
+                    store?.isInitialSetupOpen = true
+                }
+            }
         }
 
         NSApp.activate(ignoringOtherApps: true)
@@ -323,6 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",")
+        appMenu.addItem(withTitle: "Setup Assistant…", action: #selector(openSetupAssistant(_:)), keyEquivalent: "")
         appMenu.addItem(withTitle: "Reload Config & Themes", action: #selector(reloadConfig(_:)), keyEquivalent: "R")
             .keyEquivalentModifierMask = [.command, .shift]
         appMenu.addItem(.separator())
@@ -519,6 +533,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc private func openSettings(_ sender: Any?) {
         showSettingsWindow()
+    }
+    @objc private func openSetupAssistant(_ sender: Any?) {
+        mainWindow?.makeKeyAndOrderFront(nil)
+        store?.isInitialSetupOpen = true
     }
     @objc private func checkForUpdates(_ sender: Any?) {
         SettingsNavState.shared.selectedTab = .general

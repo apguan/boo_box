@@ -1,16 +1,9 @@
 import AppKit
 import SwiftUI
 
-@MainActor
-private final class CredentialOnboardingUIState: ObservableObject {
-    @Published var showImportSheet = false
-}
-
 struct MainWorkspaceView: View {
     @ObservedObject var store: SessionStore
     @ObservedObject private var updateManager = UpdateManager.shared
-    @ObservedObject private var configManager = BooBoxConfigManager.shared
-    @StateObject private var onboardingUI = CredentialOnboardingUIState()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -42,8 +35,8 @@ struct MainWorkspaceView: View {
         .sheet(item: $store.configuringTarget) { target in
             SandboxConfigSheet(store: store, target: target)
         }
-        .sheet(isPresented: $onboardingUI.showImportSheet) {
-            HostCredentialImportSheet()
+        .sheet(isPresented: $store.isInitialSetupOpen) {
+            OnboardingWizardView(store: store)
         }
     }
     private var needsTrafficLightPadding: Bool {
@@ -80,16 +73,6 @@ struct MainWorkspaceView: View {
                 ProxyAlertBanner(store: store, session: session, alert: alert)
             }
 
-            if configManager.config.secretsNetwork.proxyEnabled
-                && configManager.config.secretsNetwork.secrets.isEmpty
-                && !configManager.config.secretsNetwork.hasCompletedCredentialOnboarding {
-                CredentialOnboardingBanner(
-                    onImport: { onboardingUI.showImportSheet = true },
-                    onDismiss: {
-                        configManager.config.secretsNetwork.hasCompletedCredentialOnboarding = true
-                    }
-                )
-            }
 
             ZStack(alignment: .topTrailing) {
                 TerminalStageRepresentable(stageView: store.stageView)
@@ -159,45 +142,6 @@ private struct UpdateAvailableBanner: View {
         }
     }
 }
-
-private struct CredentialOnboardingBanner: View {
-    let onImport: () -> Void
-    let onDismiss: () -> Void
-    private let mintAccent = Color(red: 0.25, green: 0.84, blue: 0.72)
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "lock.shield.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(mintAccent)
-            Text("Pull existing Mac credentials (LLM keys, GitHub, npm, Vercel…) into boo_box's secure sidecar so every sandbox starts logged in with zero real keys.")
-                .font(.system(size: 11.5, weight: .medium))
-                .lineLimit(1)
-            Spacer()
-            Button("Import from Mac…") { onImport() }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-            Button {
-                onDismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss (always available in Settings → Secrets & Network)")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(mintAccent.opacity(0.10))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(mintAccent.opacity(0.22))
-                .frame(height: 0.5)
-        }
-    }
-}
-
 private struct UpdateProgressBanner: View {
     let text: String
 

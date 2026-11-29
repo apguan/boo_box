@@ -298,6 +298,7 @@ struct CommandPaletteOverlay: View {
                 SettingsNavState.shared.selectedTab = .connections
                 store.openSettings()
             }),
+            ("Setup Assistant…", "Run the guided boo_box initial setup & Mac credential importer", "wand.and.stars", Color(red: 0.25, green: 0.84, blue: 0.72), nil, { store.isInitialSetupOpen = true }),
             ("Find in Terminal…", "Search scrollback in the active terminal pane", "magnifyingglass", .accentColor, "⌘F", { store.openTerminalSearch() }),
             ("Check for Updates…", "Check github.com/apguan/boo_box for updates", "arrow.down.circle", .accentColor, nil, {
                 SettingsNavState.shared.selectedTab = .general

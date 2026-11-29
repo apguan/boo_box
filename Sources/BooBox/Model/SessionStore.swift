@@ -429,6 +429,7 @@ final class SessionStore: ObservableObject {
         BooBoxPaths.rootDirURL.appendingPathComponent("pinned-folders.json")
     }()
     @Published var configuringTarget: SandboxConfigTarget?
+    @Published var isInitialSetupOpen: Bool = false
     @Published var isCommandPaletteOpen: Bool = false
     @Published var isTerminalSearchOpen: Bool = false
     @Published var terminalSearchQuery: String = ""

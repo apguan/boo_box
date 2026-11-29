@@ -196,6 +196,8 @@ struct GeneralConfig: Codable, Equatable, Sendable {
     var restoreSessionsOnLaunch: Bool = true
     /// Run macOS Sandbox PTYs through `booboxd` so live shells and coding agents survive quits and auto-updates.
     var persistentSessionsEnabled: Bool = true
+    /// Tracks whether the user has completed or dismissed the interactive Initial Setup Assistant.
+    var hasCompletedInitialSetup: Bool = false
 
     init(
         workspaceMode: WorkspaceIsolationMode = .overlay,
@@ -208,7 +210,8 @@ struct GeneralConfig: Codable, Equatable, Sendable {
         autoDownloadUpdates: Bool = false,
         desktopNotificationsEnabled: Bool = true,
         restoreSessionsOnLaunch: Bool = true,
-        persistentSessionsEnabled: Bool = true
+        persistentSessionsEnabled: Bool = true,
+        hasCompletedInitialSetup: Bool = false
     ) {
         self.workspaceMode = workspaceMode
         self.confirmBeforeDeletingSession = confirmBeforeDeletingSession
@@ -221,6 +224,7 @@ struct GeneralConfig: Codable, Equatable, Sendable {
         self.desktopNotificationsEnabled = desktopNotificationsEnabled
         self.restoreSessionsOnLaunch = restoreSessionsOnLaunch
         self.persistentSessionsEnabled = persistentSessionsEnabled
+        self.hasCompletedInitialSetup = hasCompletedInitialSetup
     }
 
     init(from decoder: Decoder) throws {
@@ -236,6 +240,7 @@ struct GeneralConfig: Codable, Equatable, Sendable {
         self.desktopNotificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .desktopNotificationsEnabled) ?? true
         self.restoreSessionsOnLaunch = try c.decodeIfPresent(Bool.self, forKey: .restoreSessionsOnLaunch) ?? true
         self.persistentSessionsEnabled = try c.decodeIfPresent(Bool.self, forKey: .persistentSessionsEnabled) ?? true
+        self.hasCompletedInitialSetup = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedInitialSetup) ?? false
     }
 }
 

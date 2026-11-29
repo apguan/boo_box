@@ -33,6 +33,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 final class SettingsNavState: ObservableObject {
     static let shared = SettingsNavState()
     @Published var selectedTab: SettingsTab = .general
+    var onOpenSetupAssistant: (() -> Void)?
 }
 
 struct SettingsView: View {
@@ -357,6 +358,10 @@ private struct GeneralSettingsTab: View {
                             }
                             .controlSize(.small)
 
+                            Button("Run Setup Assistant…") {
+                                SettingsNavState.shared.onOpenSetupAssistant?()
+                            }
+                            .controlSize(.small)
                             Spacer()
 
                             Button("Reset All Settings to Defaults", role: .destructive) {
