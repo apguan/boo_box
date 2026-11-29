@@ -452,11 +452,11 @@ private struct SecretsNetworkSettingsTab: View {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsHeader(
                     title: "Secrets & Network",
-                    subtitle: "Keep real API keys in the Seatbelt-denied Host Vault (~/boo_box/vault/) or 1Password while sandboxes only ever see worthless phantom tokens (bbx_ph_...) swapped at boobox-proxy."
+                    subtitle: "Keep your real API keys on your Mac while sandboxes only see temporary fake tokens."
                 )
 
-                // 1. Egress Proxy & Firewall
-                SettingsCard(title: "Egress Proxy Sidecar (boobox-proxy)") {
+                // 1. Proxy & Internet Access
+                SettingsCard(title: "Proxy & Internet Access") {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 8) {
                             Circle()
@@ -541,12 +541,12 @@ private struct SecretsNetworkSettingsTab: View {
                     }
                 }
 
-                // 2. Selective Per-Host TLS MITM & Local Proxy CA
-                SettingsCard(title: "Selective TLS MITM & Local Proxy CA") {
+                // 2. HTTPS Protection & Local Certificate
+                SettingsCard(title: "HTTPS Protection & Local Certificate") {
                     VStack(alignment: .leading, spacing: 11) {
                         SettingsToggleRow(
-                            title: "Selective TLS MITM for secret-bound hosts",
-                            subtitle: "Intercepts HTTPS ONLY for domains bound to an active Vault secret (e.g. github.com, registry.npmjs.org, api.anthropic.com) so git, npm, curl, Node, Bun, Python, and Private Linux VMs use phantom tokens without Base-URL hacks. All other HTTPS stays raw passthrough.",
+                            title: "Swap keys automatically on HTTPS tools (git, npm, curl, AI CLIs)",
+                            subtitle: "Inspects HTTPS only for domains tied to a saved key. All other websites pass through untouched.",
                             isOn: $configManager.config.secretsNetwork.selectiveMITMEnabled
                         )
 
@@ -559,12 +559,12 @@ private struct SecretsNetworkSettingsTab: View {
                                     .padding(.top, 4)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(state.keychainCATrusted
-                                         ? "Local CA trusted in Login Keychain (100% CLI coverage)"
-                                         : "Env-var CA active (git, npm, Node, Bun, Python, curl + all Linux VMs)")
+                                         ? "Local certificate trusted (all Mac & Linux CLIs covered)"
+                                         : "Active for git, npm, Node, Bun, Python, curl & Linux VMs")
                                         .font(.system(size: 11.5, weight: .medium))
                                     Text(state.keychainCATrusted
-                                         ? "macOS Go & native CLIs (gh, fly, stripe, supabase, kubectl) automatically receive phantom tokens via Selective MITM. Private CA key stays Seatbelt-denied in ~/boo_box/vault/."
-                                         : "Zero Keychain changes made. Trusting this Mac's local CA once (Touch ID, no sudo) also unlocks phantom tokens for macOS Go CLIs (gh, fly, stripe, supabase). Linux VMs already trust it natively.")
+                                         ? "Mac Go CLIs (gh, fly, stripe, supabase) are protected with fake tokens too."
+                                         : "Optional: trust this Mac's local certificate once (Touch ID, no sudo) to also protect gh, fly, stripe, and supabase on Mac.")
                                         .font(.system(size: 10.5))
                                         .foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -576,11 +576,11 @@ private struct SecretsNetworkSettingsTab: View {
                                 }
                                 Spacer(minLength: 8)
                                 if state.keychainCATrusted {
-                                    Button("Remove CA") { removeLocalCAFromKeychain() }
+                                    Button("Remove Certificate") { removeLocalCAFromKeychain() }
                                         .controlSize(.small)
                                         .disabled(state.caBusy)
                                 } else {
-                                    Button("Trust CA…") { trustLocalCAInKeychain() }
+                                    Button("Trust Certificate…") { trustLocalCAInKeychain() }
                                         .buttonStyle(.borderedProminent)
                                         .controlSize(.small)
                                         .disabled(state.caBusy || state.proxyPort == nil)
@@ -590,11 +590,11 @@ private struct SecretsNetworkSettingsTab: View {
                     }
                 }
 
-                // 3. Host Secret Vault
-                SettingsCard(title: "Host Secret Vault (Phantom-Token Injection)") {
+                // 3. Saved Keys
+                SettingsCard(title: "Saved Keys") {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top, spacing: 10) {
-                            Text("Real secrets stay in the host-only Vault (`~/boo_box/vault/`, `0700`, Seatbelt-denied, Time Machine excluded) or 1Password (`op://`). Each tab gets its own unique phantom token (`bbx_ph_...`) revoked on close.")
+                            Text("Stored only on your Mac (~/boo_box/vault/) or 1Password. Every tab gets unique fake tokens revoked on close.")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -607,7 +607,6 @@ private struct SecretsNetworkSettingsTab: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                         }
-
                         VStack(alignment: .leading, spacing: 5) {
                             Text("Quick Presets:")
                                 .font(.system(size: 10.5))
