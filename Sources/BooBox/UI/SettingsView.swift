@@ -2023,6 +2023,8 @@ private struct GlobalEnvSettingsTab: View {
 private final class SandboxAccessInputState: ObservableObject {
     @Published var newPathText = ""
     @Published var newConfigPathText = ""
+    @Published var newDeniedPathText = ""
+    @Published var discoveredHostPathDirs: [String] = []
     @Published var showIndividualAgents = false
     @Published var showHighRiskBridges = false
     @Published var showAdvancedPaths = false
@@ -2043,6 +2045,14 @@ private struct SandboxAccessSettingsTab: View {
     private let suggestedConfigPaths = [
         "~/.config/nvim", "~/.continue", "~/.ollama", "~/.aws",
     ]
+    private let suggestedDenyPaths = [
+        "~/.orbstack/bin", "~/.docker/bin", "/opt/homebrew/bin/gh", "/Applications/1Password.app",
+    ]
+    private var riskyDeniedPaths: [(path: String, warning: String)] {
+        configManager.config.sandboxAccess.deniedReadPaths.compactMap { path in
+            SandboxAccessConfig.denyRiskWarning(for: path).map { (path, $0) }
+        }
+    }
     private var riskyConfiguredPaths: [(path: String, warning: String)] {
         configManager.config.sandboxAccess.extraReadPaths.compactMap { path in
             SandboxAccessConfig.riskWarning(for: path).map { (path, $0) }
@@ -2089,9 +2099,9 @@ private struct SandboxAccessSettingsTab: View {
                                 .foregroundStyle(Color(red: 0.25, green: 0.84, blue: 0.72))
                                 .padding(.top, 1)
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("Tools work inside; agents can't break out")
+                                Text("Mac tools bleed in read-only; nothing writes out")
                                     .font(.system(size: 12, weight: .semibold))
-                                Text("Homebrew, Node, Bun, Python, Rust, Go, and git are available read-only. Real repos, Desktop, Documents, ~/.ssh, ~/.aws, and ~/boo_box/vault are blocked by macOS Seatbelt.")
+                                Text("Your installed Mac tools and runtimes work read-only inside each sandbox. Real repos, Desktop, Documents, ~/.ssh, ~/.aws, Keychain, and ~/boo_box/vault stay blocked.")
                                     .font(.system(size: 11))
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2100,6 +2110,13 @@ private struct SandboxAccessSettingsTab: View {
 
                         Divider()
 
+                        SettingsToggleRow(
+                            title: "Inherit Mac $PATH tools & runtimes (read-only)",
+                            subtitle: "Automatically exposes non-sensitive directories from your login shell $PATH (Homebrew, Node, Bun, Cargo, Python, Go, custom CLIs) read-only. Never exposes personal folders or secrets.",
+                            isOn: $configManager.config.sandboxAccess.inheritHostPath
+                        )
+
+                        Divider()
                         SettingsToggleRow(
                             title: "Keep coding agent logins & settings synced",
                             subtitle: "Shares installed agent configs (OMP, Claude Code, Codex, OpenCode, Gemini) so you don't re-login in each sandbox.",
@@ -2130,6 +2147,105 @@ private struct SandboxAccessSettingsTab: View {
                             }
                             .padding(10)
                             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.03)))
+                        }
+                    }
+                }
+
+                // 2. Blocked Paths (User Deny List)
+                SettingsCard(title: "Blocked Paths (Deny List)") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Block specific binaries, apps, or folders inside macOS Sandboxes. Always overrides system defaults, inherited $PATH, and custom rules. Applies to new tabs, splits, and restarted sandboxes.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if !riskyDeniedPaths.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(riskyDeniedPaths, id: \.path) { item in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.orange)
+                                            .padding(.top, 1)
+                                        Text(item.warning)
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.orange)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(8)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.orange.opacity(0.09)))
+                        }
+
+                        if !configManager.config.sandboxAccess.deniedReadPaths.isEmpty {
+                            VStack(spacing: 5) {
+                                ForEach(configManager.config.sandboxAccess.deniedReadPaths, id: \.self) { path in
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "hand.raised.fill")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(Color(red: 1.0, green: 0.42, blue: 0.38))
+                                        Text(path)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                        Button {
+                                            configManager.config.sandboxAccess.deniedReadPaths.removeAll { $0 == path }
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Remove from Deny List")
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(Color(red: 1.0, green: 0.42, blue: 0.38).opacity(0.08))
+                                    )
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            TextField("/Applications/1Password.app or /opt/homebrew/bin/gh", text: $input.newDeniedPathText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .onSubmit { addDeniedPath() }
+                            Button("Block") { addDeniedPath() }
+                                .controlSize(.small)
+                                .disabled(input.newDeniedPathText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Browse…") { pickDeniedPath() }
+                                .controlSize(.small)
+                        }
+
+                        let remainingSuggestions = suggestedDenyPaths.filter {
+                            !configManager.config.sandboxAccess.deniedReadPaths.contains($0)
+                        }
+                        if !remainingSuggestions.isEmpty {
+                            HStack(spacing: 5) {
+                                Text("Examples:")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.tertiary)
+                                FlowChipLayout(spacing: 5) {
+                                    ForEach(remainingSuggestions, id: \.self) { suggestion in
+                                        Button {
+                                            configManager.config.sandboxAccess.deniedReadPaths.append(suggestion)
+                                        } label: {
+                                            Text("+ \(suggestion)")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 6.5)
+                                                .padding(.vertical, 2)
+                                                .background(Capsule().fill(Color.primary.opacity(0.055)))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2226,20 +2342,57 @@ private struct SandboxAccessSettingsTab: View {
 
                         if input.showAdvancedPaths {
                             Divider()
-                            Text("Built-in read-only toolchains:")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            FlowChipLayout(spacing: 5) {
-                                ForEach(builtInToolchains, id: \.self) { label in
-                                    Text(label)
-                                        .font(.system(size: 10, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2.5)
-                                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            if configManager.config.sandboxAccess.inheritHostPath {
+                                Text("Inherited read-only Mac $PATH directories (click Block to deny any):")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                if input.discoveredHostPathDirs.isEmpty {
+                                    Text("Loading inherited $PATH directories…")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.tertiary)
+                                } else {
+                                    VStack(spacing: 4) {
+                                        ForEach(input.discoveredHostPathDirs, id: \.self) { dir in
+                                            HStack(spacing: 8) {
+                                                Text(abbreviateHomePath(dir))
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Spacer()
+                                                let isSystemCore = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].contains(dir)
+                                                if !isSystemCore {
+                                                    Button("Block") {
+                                                        let display = abbreviateHomePath(dir)
+                                                        if !configManager.config.sandboxAccess.deniedReadPaths.contains(display) {
+                                                            configManager.config.sandboxAccess.deniedReadPaths.append(display)
+                                                            refreshDiscoveredHostPaths()
+                                                        }
+                                                    }
+                                                    .controlSize(.mini)
+                                                }
+                                            }
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.primary.opacity(0.035)))
+                                        }
+                                    }
+                                }
+                            } else {
+                                Text("Built-in read-only toolchains:")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                FlowChipLayout(spacing: 5) {
+                                    ForEach(builtInToolchains, id: \.self) { label in
+                                        Text(label)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2.5)
+                                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                    }
                                 }
                             }
-
                             Divider()
                             Text("Extra Read-Only Paths & Binaries (added to sandbox PATH)")
                                 .font(.system(size: 11, weight: .semibold))
@@ -2331,6 +2484,13 @@ private struct SandboxAccessSettingsTab: View {
             }
             .padding(22)
         }
+        .onAppear { refreshDiscoveredHostPaths() }
+        .onChange(of: configManager.config.sandboxAccess.deniedReadPaths) {
+            refreshDiscoveredHostPaths()
+        }
+        .onChange(of: configManager.config.sandboxAccess.inheritHostPath) {
+            refreshDiscoveredHostPaths()
+        }
     }
 
     private func addPath() {
@@ -2340,6 +2500,51 @@ private struct SandboxAccessSettingsTab: View {
             configManager.config.sandboxAccess.extraReadPaths.append(trimmed)
         }
         input.newPathText = ""
+    }
+
+    private func abbreviateHomePath(_ path: String) -> String {
+        let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
+        if path.hasPrefix(home + "/") {
+            return "~/" + String(path.dropFirst(home.count + 1))
+        }
+        return path
+    }
+
+    private func refreshDiscoveredHostPaths() {
+        let cfg = configManager.config
+        DispatchQueue.global(qos: .utility).async {
+            let dirs = MacOSSandboxManager.shared.discoveredSafeHostToolchains(config: cfg).pathDirs
+            DispatchQueue.main.async {
+                input.discoveredHostPathDirs = dirs
+            }
+        }
+    }
+
+    private func addDeniedPath() {
+        let trimmed = input.newDeniedPathText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !configManager.config.sandboxAccess.deniedReadPaths.contains(trimmed) {
+            configManager.config.sandboxAccess.deniedReadPaths.append(trimmed)
+        }
+        input.newDeniedPathText = ""
+    }
+
+    private func pickDeniedPath() {
+        let panel = NSOpenPanel()
+        panel.title = "Block File, App, or Folder Inside Sandboxes"
+        panel.message = "Selected item will be kernel-blocked from reading, executing, and writing inside macOS Sandboxes."
+        panel.prompt = "Block Path"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.showsHiddenFiles = true
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        for url in panel.urls {
+            let display = abbreviateHomePath(url.path)
+            if !configManager.config.sandboxAccess.deniedReadPaths.contains(display) {
+                configManager.config.sandboxAccess.deniedReadPaths.append(display)
+            }
+        }
     }
 
     private func addConfigPath() {

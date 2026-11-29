@@ -155,6 +155,239 @@ final class MacOSSandboxManager: @unchecked Sendable {
     private var activeCloneProcess: Process?
     private var activeCloneSessionDir: URL?
     private var activeCloneCancelled = false
+    private let hostLoginPathLock = NSLock()
+    private var cachedHostLoginPathEntries: [String]?
+
+    struct InheritedHostTools: Sendable {
+        let pathDirs: [String]
+        let extraHomeReadSubpaths: [String]
+    }
+
+    /// Discovers the user's real login shell `$PATH` once (cached in memory, 2.5s cap) merged with
+    /// the process environment `$PATH` (so CLI launches like `boo .` keep active shell toolchains).
+    func hostLoginPathEntries() -> [String] {
+        hostLoginPathLock.lock()
+        if let cached = cachedHostLoginPathEntries {
+            hostLoginPathLock.unlock()
+            return cached
+        }
+        hostLoginPathLock.unlock()
+
+        var entries: [String] = []
+        var seen = Set<String>()
+        func appendEntries(from rawPath: String) {
+            for part in rawPath.split(separator: ":").map(String.init) {
+                let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed.hasPrefix("/"), !seen.contains(trimmed) else { continue }
+                seen.insert(trimmed)
+                entries.append(trimmed)
+            }
+        }
+
+        // 1. Probe login interactive shell PATH once so Finder/Dock launches inherit Homebrew, fnm,
+        //    cargo, conda, mise, /pkg/env/global/bin, ~/.orbstack/bin, etc.
+        let shellPath: String = {
+            if let s = ProcessInfo.processInfo.environment["SHELL"],
+               (s.hasSuffix("/zsh") || s.hasSuffix("/bash")),
+               FileManager.default.isExecutableFile(atPath: s) {
+                return s
+            }
+            return "/bin/zsh"
+        }()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: shellPath)
+        proc.arguments = ["-ilc", "printf '%s' \"$PATH\""]
+        proc.environment = [
+            "HOME": realHomeURL.path,
+            "USER": NSUserName(),
+            "LOGNAME": NSUserName(),
+            "SHELL": shellPath,
+            "TERM": "dumb",
+            "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        if (try? proc.run()) != nil {
+            final class DataBox: @unchecked Sendable { var data = Data() }
+            let box = DataBox()
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
+                box.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                sem.signal()
+            }
+            let doneSem = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).async {
+                proc.waitUntilExit()
+                doneSem.signal()
+            }
+            if doneSem.wait(timeout: .now() + 2.5) == .timedOut {
+                proc.terminate()
+            }
+            _ = sem.wait(timeout: .now() + 0.5)
+            if let raw = String(data: box.data, encoding: .utf8) {
+                // Take last non-empty line in case shell rc printed anything before PATH
+                let lastLine = raw.split(whereSeparator: \.isNewline).last.map(String.init) ?? raw
+                appendEntries(from: lastLine)
+            }
+        }
+
+        // 2. Also merge current process PATH (captures live CLI invocations like `boo .`)
+        if let procPath = ProcessInfo.processInfo.environment["PATH"] {
+            appendEntries(from: procPath)
+        }
+
+        hostLoginPathLock.lock()
+        cachedHostLoginPathEntries = entries
+        hostLoginPathLock.unlock()
+        return entries
+    }
+
+    /// Returns true if a host `$PATH` directory is safe to bleed into macOS Sandboxes read-only.
+    /// Refuses personal data, credential stores, browser profiles, other users, `/Volumes`, and `~/boo_box`.
+    func isSafeInheritedHostPathDir(_ resolvedPath: String) -> Bool {
+        let clean = resolvedPath.count > 1 && resolvedPath.hasSuffix("/")
+            ? String(resolvedPath.dropLast())
+            : resolvedPath
+        guard clean.hasPrefix("/") else { return false }
+
+        let forbiddenExact: Set<String> = [
+            "/", "/Users", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/Volumes",
+        ]
+        if forbiddenExact.contains(clean) { return false }
+        if clean.hasPrefix("/private/tmp/") || clean.hasPrefix("/tmp/")
+            || clean.hasPrefix("/private/var/folders/") || clean.hasPrefix("/var/folders/")
+            || clean.hasPrefix("/Volumes/") {
+            return false
+        }
+
+        let realHome = realHomeURL.path
+        if !clean.hasPrefix("/Users/") {
+            // System / Homebrew / /usr/local / /Applications / /Library / /pkg / /nix — already RO by default
+            return true
+        }
+        // Inside /Users: ONLY allow safe tool/runtime dirs inside this user's own home
+        guard clean.hasPrefix(realHome + "/") else { return false }
+
+        let booboxRoot = BooBoxPaths.rootDirURL.resolvingSymlinksInPath().path
+        let forbiddenHomePrefixes = [
+            "\(realHome)/Desktop",
+            "\(realHome)/Documents",
+            "\(realHome)/Downloads",
+            "\(realHome)/Movies",
+            "\(realHome)/Music",
+            "\(realHome)/Pictures",
+            "\(realHome)/Public",
+            "\(realHome)/.ssh",
+            "\(realHome)/.aws",
+            "\(realHome)/.gnupg",
+            "\(realHome)/.kube",
+            "\(realHome)/.config",
+            "\(realHome)/boo_box",
+            booboxRoot,
+            "\(realHome)/.omp",
+            "\(realHome)/.claude",
+            "\(realHome)/.codex",
+            "\(realHome)/.gemini",
+            "\(realHome)/.local/state",
+            "\(realHome)/.local/share/opencode",
+            "\(realHome)/.local/share/gh",
+            "\(realHome)/.local/share/graphite",
+            "\(realHome)/.local/share/zero",
+            "\(realHome)/Library/Keychains",
+            "\(realHome)/Library/Cookies",
+            "\(realHome)/Library/Safari",
+            "\(realHome)/Library/Mail",
+            "\(realHome)/Library/Messages",
+            "\(realHome)/Library/Preferences",
+            "\(realHome)/Library/Caches",
+            "\(realHome)/Library/Containers",
+            "\(realHome)/Library/Group Containers",
+            "\(realHome)/Library/Application Support/Google",
+            "\(realHome)/Library/Application Support/1Password",
+            "\(realHome)/Library/Application Support/Firefox",
+            "\(realHome)/Library/Application Support/Arc",
+            "\(realHome)/Library/Application Support/Claude",
+            "\(realHome)/Library/Application Support/Code",
+        ]
+        for prefix in forbiddenHomePrefixes {
+            if clean == prefix || clean.hasPrefix(prefix + "/") {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Whether a `.../bin` directory's parent can safely be granted read-only access for sibling `lib/`/`share/`.
+    /// Explicitly refuses parents that may hold credentials or host sockets (`~/.cargo`, `~/.docker`, `~/.orbstack`, etc.).
+    private func canExpandToolchainParent(_ parent: String) -> Bool {
+        let realHome = realHomeURL.path
+        let neverExpand: Set<String> = [
+            realHome,
+            "\(realHome)/.local",
+            "\(realHome)/.local/share",
+            "\(realHome)/.cargo",
+            "\(realHome)/.docker",
+            "\(realHome)/.orbstack",
+            "\(realHome)/.bun",
+            "\(realHome)/.deno",
+            "\(realHome)/go",
+            "\(realHome)/Library",
+            "\(realHome)/Library/Application Support",
+            "\(realHome)/.config",
+        ]
+        guard !neverExpand.contains(parent) else { return false }
+        return isSafeInheritedHostPathDir(parent)
+    }
+
+    /// Computes safe read-only inherited `$PATH` directories + `$HOME` read subpaths, respecting user Deny List.
+    func discoveredSafeHostToolchains(config cfg: BooBoxConfig) -> InheritedHostTools {
+        let access = cfg.sandboxAccess
+        guard access.inheritHostPath else {
+            return InheritedHostTools(pathDirs: [], extraHomeReadSubpaths: [])
+        }
+        let denied = access.resolvedDeniedPaths()
+        let fm = FileManager.default
+        let realHome = realHomeURL.path
+
+        var pathDirs: [String] = []
+        var seenPathDirs = Set<String>()
+        var homeReads: [String] = []
+        var seenHomeReads = Set<String>()
+
+        for raw in hostLoginPathEntries() {
+            let resolved = URL(fileURLWithPath: raw).resolvingSymlinksInPath().path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue else { continue }
+            guard isSafeInheritedHostPathDir(resolved) else { continue }
+            guard !access.isPathDenied(raw, denied: denied), !access.isPathDenied(resolved, denied: denied) else { continue }
+
+            if !seenPathDirs.contains(resolved) {
+                seenPathDirs.insert(resolved)
+                pathDirs.append(resolved)
+            }
+
+            if resolved.hasPrefix(realHome + "/") {
+                if !seenHomeReads.contains(resolved) {
+                    seenHomeReads.insert(resolved)
+                    homeReads.append(resolved)
+                }
+                let last = URL(fileURLWithPath: resolved).lastPathComponent
+                if last == "bin" || last == "sbin" || last == "shims" {
+                    let parent = URL(fileURLWithPath: resolved).deletingLastPathComponent().path
+                    if canExpandToolchainParent(parent),
+                       !access.isPathDenied(parent, denied: denied),
+                       !seenHomeReads.contains(parent) {
+                        seenHomeReads.insert(parent)
+                        homeReads.append(parent)
+                    }
+                }
+            }
+        }
+        return InheritedHostTools(pathDirs: pathDirs, extraHomeReadSubpaths: homeReads)
+    }
+
 
     /// Immediately cancels an in-flight GUI project clone and reaps its partial session directory in the background.
     func cancelActiveClone() {
@@ -1303,7 +1536,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             "UV_TOOL_BIN_DIR": sandbox.homeDir.appendingPathComponent(".local/bin").path,
             "GOPATH": sandbox.homeDir.appendingPathComponent("go").path,
             "CARGO_INSTALL_ROOT": sandbox.homeDir.appendingPathComponent(".cargo").path,
-            "RUSTUP_HOME": "\(realHome)/.rustup",
             "CARGO_HOME": sandbox.homeDir.appendingPathComponent(".cargo").path,
             "BOOBOX_MODE": "mac_sandbox",
             "BOOBOX_SESSION_ID": sandbox.shortID,
@@ -1321,9 +1553,34 @@ final class MacOSSandboxManager: @unchecked Sendable {
             "GIT_CONFIG_VALUE_3": "false",
             "PATH": buildSandboxPATH(for: sandbox, config: cfg),
         ]
+        // Read-only host language runtime roots (bleed IN read-only so cargo/pyenv/rbenv/mise/asdf/nvm/volta/sdkman
+        // work out of the box without copying gigabytes; writes remain jailed inside the sandbox).
+        let deniedPaths = access.resolvedDeniedPaths()
+        let readOnlyHostRuntimes: [(String, String)] = [
+            ("RUSTUP_HOME", "\(realHome)/.rustup"),
+            ("PYENV_ROOT", "\(realHome)/.pyenv"),
+            ("RBENV_ROOT", "\(realHome)/.rbenv"),
+            ("ASDF_DATA_DIR", "\(realHome)/.asdf"),
+            ("MISE_DATA_DIR", "\(realHome)/.local/share/mise"),
+            ("SDKMAN_DIR", "\(realHome)/.sdkman"),
+            ("NVM_DIR", "\(realHome)/.nvm"),
+            ("VOLTA_HOME", "\(realHome)/.volta"),
+        ]
+        for (envKey, hostDir) in readOnlyHostRuntimes {
+            if FileManager.default.fileExists(atPath: hostDir),
+               !access.isPathDenied(hostDir, denied: deniedPaths) {
+                env[envKey] = hostDir
+            }
+        }
         if persistentTools {
             for (k, v) in GlobalEnvManager.environmentVariables(at: toolsRoot, realHome: realHome) {
                 env[k] = v
+            }
+        }
+        // Ensure user Deny List also suppresses any host runtime path injected by GlobalEnvManager
+        for runtimeKey in ["RUSTUP_HOME", "PYENV_ROOT", "RBENV_ROOT", "ASDF_DATA_DIR", "MISE_DATA_DIR", "SDKMAN_DIR", "NVM_DIR", "VOLTA_HOME"] {
+            if let val = env[runtimeKey], access.isPathDenied(val, denied: deniedPaths) {
+                env.removeValue(forKey: runtimeKey)
             }
         }
         let cltSDK = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
@@ -1355,7 +1612,8 @@ final class MacOSSandboxManager: @unchecked Sendable {
         // Opt-in host capabilities (configured in Settings → Sandbox Access)
         if access.allowHostGitConfig {
             let hostGitConfig = "\(realHome)/.gitconfig"
-            if FileManager.default.fileExists(atPath: hostGitConfig) {
+            if FileManager.default.fileExists(atPath: hostGitConfig),
+               !access.isPathDenied(hostGitConfig, denied: deniedPaths) {
                 env["GIT_CONFIG_GLOBAL"] = hostGitConfig
             }
         }
@@ -1624,6 +1882,7 @@ final class MacOSSandboxManager: @unchecked Sendable {
         let allExtraRead = access.extraReadPaths + cfg.ephemeralSetup.sandboxExtraReadPaths
         var extraReadLiterals: [String] = []
         var extraWriteLiterals: [String] = []
+        let deniedPaths = access.resolvedDeniedPaths()
 
         func addAncestorMetadata(for fullPath: String) {
             var cursor = URL(fileURLWithPath: fullPath).deletingLastPathComponent().path
@@ -1646,6 +1905,24 @@ final class MacOSSandboxManager: @unchecked Sendable {
                 extraReadPaths.append(resolved)
             }
             addAncestorMetadata(for: resolved)
+        }
+
+        // Dynamic read-only bleed-in of safe toolchain dirs discovered from host login `$PATH`
+        let inheritedTools = discoveredSafeHostToolchains(config: cfg)
+        for inheritedDir in inheritedTools.extraHomeReadSubpaths {
+            if !extraReadPaths.contains(inheritedDir) {
+                extraReadPaths.append(inheritedDir)
+            }
+            addAncestorMetadata(for: inheritedDir)
+        }
+        // Also allow read-only host runtime dirs (`~/.local/share/mise`, `~/.sdkman`) when present & not denied
+        for extraRuntime in ["\(realHomeURL.path)/.local/share/mise", "\(realHomeURL.path)/.sdkman"] {
+            if FileManager.default.fileExists(atPath: extraRuntime),
+               !access.isPathDenied(extraRuntime, denied: deniedPaths),
+               !extraReadPaths.contains(extraRuntime) {
+                extraReadPaths.append(extraRuntime)
+                addAncestorMetadata(for: extraRuntime)
+            }
         }
 
         if access.allowHostGitConfig {
@@ -1713,6 +1990,38 @@ final class MacOSSandboxManager: @unchecked Sendable {
             extraWritePaths.map { "    (subpath \"\(sbplEscape($0))\")" } +
             extraWriteLiterals.map { "    (literal \"\(sbplEscape($0))\")" }
         ).joined(separator: "\n")
+        // User-configured Deny List: emitted LAST among filesystem rules so macOS Seatbelt
+        // (last-matching-rule-wins) guarantees user blocks override `(allow default)`, inherited `$PATH`,
+        // Homebrew, `/Applications`, and custom paths.
+        let userDenyBlock: String = {
+            guard !deniedPaths.isEmpty else { return "" }
+            var rules: [String] = []
+            var seenRules = Set<String>()
+            for item in deniedPaths {
+                let op = item.isFile ? "literal" : "subpath"
+                for candidate in [item.raw, item.resolved] {
+                    let rule = "    (\(op) \"\(sbplEscape(candidate))\")"
+                    if !seenRules.contains(rule) {
+                        seenRules.insert(rule)
+                        rules.append(rule)
+                    }
+                }
+            }
+            guard !rules.isEmpty else { return "" }
+            let joined = rules.joined(separator: "\n")
+            return """
+            ;; User-configured Deny List (overrides system defaults, inherited $PATH, and custom paths)
+            (deny file-read* file-test-existence
+            \(joined)
+            )
+            (deny file-write*
+            \(joined)
+            )
+            (deny process-exec
+            \(joined)
+            )
+            """
+        }()
         let netCfg = cfg.secretsNetwork
         let proxyPort = netCfg.proxyEnabled ? SecretsVaultManager.shared.currentProxyPort : nil
         let networkPolicyBlock: String = {
@@ -1866,6 +2175,7 @@ final class MacOSSandboxManager: @unchecked Sendable {
             (subpath "\(realHome)/boo_box/vault")
             (subpath "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("vault").path))")
         )
+        \(userDenyBlock)
         \(networkPolicyBlock)
         \(overlayPortBlock)
         """
@@ -2266,6 +2576,10 @@ final class MacOSSandboxManager: @unchecked Sendable {
     /// Refreshes `.boobox-env.sh` + `.boobox-bin/boobox-git-cred` for every currently open macOS sandbox.
     func syncLiveEnvFiles(for sandboxes: [MacSandboxSession], config cfg: BooBoxConfig) {
         for sandbox in sandboxes {
+            let effectiveCfg = cfg.applying(overrides: sandbox.overrides)
+            syncSharedConfigSymlinks(in: sandbox.homeDir, config: effectiveCfg)
+            let sbpl = generateSBPLProfile(for: sandbox, config: effectiveCfg)
+            try? sbpl.write(to: sandbox.profileURL, atomically: true, encoding: .utf8)
             writeSandboxEnvFile(for: sandbox, config: cfg)
         }
     }
@@ -2371,9 +2685,17 @@ final class MacOSSandboxManager: @unchecked Sendable {
         let realHome = realHomeURL.path
         let sessHome = sandbox.homeDir.path
         let fm = FileManager.default
+        let access = cfg.sandboxAccess
+        let deniedPaths = access.resolvedDeniedPaths()
         var parts: [String] = []
 
-        // 1. Session-local writable bin dirs FIRST, followed by persistent sandbox tools (`~/boo_box/tools`)
+        func appendIfAllowed(_ dir: String) {
+            guard !dir.isEmpty, !parts.contains(dir) else { return }
+            guard !access.isPathDenied(dir, denied: deniedPaths) else { return }
+            parts.append(dir)
+        }
+
+        // 1. Session-local writable bin dirs FIRST, followed by persistent sandbox tools (`~/boo_box/env`)
         let sessionBins = [
             "\(sessHome)/.boobox-bin",
             "\(sessHome)/.local/bin",
@@ -2383,25 +2705,35 @@ final class MacOSSandboxManager: @unchecked Sendable {
             "\(sessHome)/.cargo/bin",
             "\(sessHome)/go/bin",
         ]
-        parts.append(contentsOf: sessionBins)
+        for b in sessionBins where !parts.contains(b) {
+            parts.append(b)
+        }
 
-        if cfg.sandboxAccess.persistentSandboxTools {
-            let toolsRoot = cfg.sandboxAccess.resolvedToolsURL()
-            for b in GlobalEnvManager.binPaths(at: toolsRoot) where !parts.contains(b) {
-                parts.append(b)
+        if access.persistentSandboxTools {
+            let toolsRoot = access.resolvedToolsURL()
+            for b in GlobalEnvManager.binPaths(at: toolsRoot) {
+                appendIfAllowed(b)
             }
         }
-        // 2. Host user-managed read-only toolchains BEFORE /opt/homebrew/bin (matches host shell precedence
-        //    so e.g. ~/.bun/bin/bun 1.4.4 wins over older Homebrew bun 1.4.0)
+
+        // 2. Dynamically inherited host login `$PATH` directories (preserves user's real Mac tool order & versions
+        //    read-only: fnm/nvm active Node, bun, cargo, pyenv, conda, /pkg/env/global/bin, /opt/homebrew/bin, etc.)
+        if access.inheritHostPath {
+            let inherited = discoveredSafeHostToolchains(config: cfg)
+            for dir in inherited.pathDirs {
+                appendIfAllowed(dir)
+            }
+        }
+
+        // 3. Fallback well-known host user-managed read-only toolchains (when login shell didn't export them)
         let userPreferredBins = [
             "\(realHome)/.local/bin",
             "\(realHome)/.bun/bin",
         ]
-        for b in userPreferredBins where fm.fileExists(atPath: b) && !parts.contains(b) {
-            parts.append(b)
+        for b in userPreferredBins where fm.fileExists(atPath: b) {
+            appendIfAllowed(b)
         }
 
-        // Pick up latest fnm-managed Node version (XDG ~/.local/share/fnm + ~/Library/Application Support/fnm)
         for fnmRoot in [
             "\(realHome)/.local/share/fnm/node-versions",
             "\(realHome)/Library/Application Support/fnm/node-versions",
@@ -2409,38 +2741,37 @@ final class MacOSSandboxManager: @unchecked Sendable {
             if let versions = try? fm.contentsOfDirectory(atPath: fnmRoot).sorted(by: >) {
                 for v in versions {
                     let bin = "\(fnmRoot)/\(v)/installation/bin"
-                    if fm.fileExists(atPath: bin) && !parts.contains(bin) {
-                        parts.append(bin)
+                    if fm.fileExists(atPath: bin) {
+                        appendIfAllowed(bin)
                         break
                     }
                 }
             }
         }
 
-        // Standard nvm fallback if present
         let nvmNodeVersions = "\(realHome)/.nvm/versions/node"
         if let versions = try? fm.contentsOfDirectory(atPath: nvmNodeVersions).sorted(by: >) {
             for v in versions {
                 let bin = "\(nvmNodeVersions)/\(v)/bin"
-                if fm.fileExists(atPath: bin) && !parts.contains(bin) {
-                    parts.append(bin)
+                if fm.fileExists(atPath: bin) {
+                    appendIfAllowed(bin)
                     break
                 }
             }
         }
 
         // Include user-configured extra read-only binary dirs from Settings → Sandbox Access
-        for rawPath in cfg.sandboxAccess.extraReadPaths {
+        for rawPath in access.extraReadPaths {
             let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let resolved = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).resolvingSymlinksInPath().path
             var isDir: ObjCBool = false
-            if fm.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue, !parts.contains(resolved) {
-                parts.append(resolved)
+            if fm.fileExists(atPath: resolved, isDirectory: &isDir), isDir.boolValue {
+                appendIfAllowed(resolved)
             }
         }
 
-        // 3. Remaining host toolchains & Homebrew / system bins
+        // 4. Remaining host toolchains & Homebrew / system bins
         let candidates = [
             "\(realHome)/.cargo/bin",
             "\(realHome)/go/bin",
@@ -2457,8 +2788,8 @@ final class MacOSSandboxManager: @unchecked Sendable {
             "/usr/sbin",
             "/sbin",
         ]
-        for c in candidates where !parts.contains(c) {
-            parts.append(c)
+        for c in candidates {
+            appendIfAllowed(c)
         }
         return parts.joined(separator: ":")
     }

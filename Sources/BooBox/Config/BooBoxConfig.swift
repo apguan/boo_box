@@ -618,6 +618,12 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
     var extraConfigPaths: [String] = []
     /// Extra host directories granted read-only access (and added to PATH when applicable) inside macOS Sandbox sessions.
     var extraReadPaths: [String] = []
+    /// Dynamically inherit safe tool & binary directories from the user's real Mac login `$PATH`
+    /// read-only into macOS Sandboxes (writes remain strictly jailed inside the sandbox).
+    var inheritHostPath: Bool = true
+    /// User-defined Deny List: host paths (files, apps, binaries, or folders) kernel-blocked from read,
+    /// existence check, execution, and write inside macOS Sandboxes. Always overrides default & inherited allows.
+    var deniedReadPaths: [String] = []
     /// Opt-in: expose host `~/.gitconfig` read-only for git user name/email/aliases (never `~/.git-credentials`).
     var allowHostGitConfig: Bool = false
     /// Opt-in (risk): forward host `SSH_AUTH_SOCK` so sandboxed tools can use loaded ssh-agent keys without reading `~/.ssh`.
@@ -639,6 +645,8 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         sandboxToolsPath: String = "~/boo_box/env",
         extraConfigPaths: [String] = [],
         extraReadPaths: [String] = [],
+        inheritHostPath: Bool = true,
+        deniedReadPaths: [String] = [],
         allowHostGitConfig: Bool = false,
         allowSSHAgent: Bool = false,
         allowDockerSocket: Bool = false,
@@ -655,6 +663,8 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         self.sandboxToolsPath = sandboxToolsPath
         self.extraConfigPaths = extraConfigPaths
         self.extraReadPaths = extraReadPaths
+        self.inheritHostPath = inheritHostPath
+        self.deniedReadPaths = deniedReadPaths
         self.allowHostGitConfig = allowHostGitConfig
         self.allowSSHAgent = allowSSHAgent
         self.allowDockerSocket = allowDockerSocket
@@ -685,6 +695,8 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         }
         self.extraConfigPaths = try c.decodeIfPresent([String].self, forKey: .extraConfigPaths) ?? []
         self.extraReadPaths = try c.decodeIfPresent([String].self, forKey: .extraReadPaths) ?? []
+        self.inheritHostPath = try c.decodeIfPresent(Bool.self, forKey: .inheritHostPath) ?? true
+        self.deniedReadPaths = try c.decodeIfPresent([String].self, forKey: .deniedReadPaths) ?? []
         self.allowHostGitConfig = try c.decodeIfPresent(Bool.self, forKey: .allowHostGitConfig) ?? false
         self.allowSSHAgent = try c.decodeIfPresent(Bool.self, forKey: .allowSSHAgent) ?? false
         self.allowDockerSocket = try c.decodeIfPresent(Bool.self, forKey: .allowDockerSocket) ?? false
@@ -711,15 +723,18 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         let fm = FileManager.default
         var out: [SharedConfigMapping] = []
         var seen = Set<String>()
+        let denied = resolvedDeniedPaths()
 
         func addRel(_ rel: String, createIfMissing: Bool = false) {
             let hostPath = "\(realHome)/\(rel)"
             guard !seen.contains(hostPath) else { return }
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: hostPath, isDirectory: &isDir) {
+                guard !isPathDenied(hostPath, denied: denied) else { return }
                 seen.insert(hostPath)
                 out.append(SharedConfigMapping(relativePath: rel, hostPath: hostPath, isFile: !isDir.boolValue))
             } else if createIfMissing {
+                guard !isPathDenied(hostPath, denied: denied) else { return }
                 try? fm.createDirectory(atPath: hostPath, withIntermediateDirectories: true)
                 if fm.fileExists(atPath: hostPath) {
                     seen.insert(hostPath)
@@ -784,6 +799,7 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
             guard !rel.isEmpty, !seen.contains(expanded) else { continue }
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: expanded, isDirectory: &isDir) {
+                guard !isPathDenied(expanded, denied: denied) else { continue }
                 seen.insert(expanded)
                 out.append(SharedConfigMapping(relativePath: rel, hostPath: expanded, isFile: !isDir.boolValue))
             }
@@ -811,6 +827,79 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
             if expanded == prefix || expanded.hasPrefix(prefix + "/") {
                 return reason
             }
+        }
+        return nil
+    }
+
+    struct ResolvedDeniedPath: Equatable, Sendable {
+        let raw: String
+        let resolved: String
+        let isFile: Bool
+    }
+
+    /// Expands `~` and resolves symlinks for every user-configured Deny List path.
+    func resolvedDeniedPaths() -> [ResolvedDeniedPath] {
+        let fm = FileManager.default
+        var out: [ResolvedDeniedPath] = []
+        var seen = Set<String>()
+        for entry in deniedReadPaths {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var expanded = (trimmed as NSString).expandingTildeInPath
+            if expanded.count > 1, expanded.hasSuffix("/") {
+                expanded = String(expanded.dropLast())
+            }
+            guard expanded.hasPrefix("/") else { continue }
+            let resolved = URL(fileURLWithPath: expanded).resolvingSymlinksInPath().path
+            let key = "\(expanded)|\(resolved)"
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            var isDir: ObjCBool = false
+            let exists = fm.fileExists(atPath: resolved, isDirectory: &isDir)
+            // If it does not exist yet, treat as subpath (defensive: blocks future creations/dirs too)
+            out.append(ResolvedDeniedPath(raw: expanded, resolved: resolved, isFile: exists && !isDir.boolValue))
+        }
+        return out
+    }
+
+    /// True if `candidatePath` equals or sits inside any user-configured Deny List entry.
+    func isPathDenied(_ candidatePath: String, denied: [ResolvedDeniedPath]? = nil) -> Bool {
+        let list = denied ?? resolvedDeniedPaths()
+        guard !list.isEmpty else { return false }
+        let cleanRaw = candidatePath.count > 1 && candidatePath.hasSuffix("/")
+            ? String(candidatePath.dropLast())
+            : candidatePath
+        let cleanResolved = URL(fileURLWithPath: cleanRaw).resolvingSymlinksInPath().path
+        for item in list {
+            for target in [item.raw, item.resolved] {
+                if cleanRaw == target || cleanResolved == target {
+                    return true
+                }
+                if !item.isFile {
+                    let prefix = target == "/" ? "/" : target + "/"
+                    if cleanRaw.hasPrefix(prefix) || cleanResolved.hasPrefix(prefix) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Warns if a Deny List item would block a critical macOS system path needed to boot `/bin/zsh`.
+    static func denyRiskWarning(for rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var expanded = (trimmed as NSString).expandingTildeInPath
+        if expanded.count > 1, expanded.hasSuffix("/") {
+            expanded = String(expanded.dropLast())
+        }
+        let criticalRoots: Set<String> = [
+            "/", "/System", "/usr", "/usr/bin", "/usr/lib", "/bin", "/sbin",
+            "/dev", "/private/etc", "/etc", "/Library/Frameworks",
+        ]
+        if criticalRoots.contains(expanded) {
+            return "Blocking \(expanded) may prevent the sandbox shell (/bin/zsh) from starting. Block a specific binary or subfolder instead."
         }
         return nil
     }
