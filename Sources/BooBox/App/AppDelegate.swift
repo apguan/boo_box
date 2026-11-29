@@ -54,7 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if old.ephemeralSetup.privateVMSetupScript != new.ephemeralSetup.privateVMSetupScript
                 || old.ephemeralSetup.injectEnvIntoPrivateVM != new.ephemeralSetup.injectEnvIntoPrivateVM
                 || (new.ephemeralSetup.injectEnvIntoPrivateVM && old.ephemeralSetup.envVars != new.ephemeralSetup.envVars)
-                || old.privateVM != new.privateVM {
+                || old.privateVM != new.privateVM
+                || old.secretsNetwork.secrets != new.secretsNetwork.secrets
+                || old.secretsNetwork.selectiveMITMEnabled != new.secretsNetwork.selectiveMITMEnabled
+                || old.secretsNetwork.proxyEnabled != new.secretsNetwork.proxyEnabled {
                 MicroVMManager.shared.invalidateWarmPool()
             }
             if old.secretsNetwork != new.secretsNetwork {
@@ -62,7 +65,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if old.connections != new.connections
                 || old.ephemeralSetup != new.ephemeralSetup
-                || old.sandboxAccess != new.sandboxAccess {
+                || old.sandboxAccess != new.sandboxAccess
+                || old.secretsNetwork != new.secretsNetwork {
                 sessionStore?.syncLiveSandboxEnvironments()
             }
         }

@@ -281,6 +281,8 @@ struct PrivateVMConfig: Codable, Equatable, Sendable {
     var autoDetectDockerfile: Bool = true
     /// Mount Dockerfile context directory strictly read-only during provisioning to satisfy `COPY` instructions (unmounted afterward if VM has no host share).
     var dockerfileCopyContext: Bool = true
+    /// Route Private Linux VMs through host `boobox-proxy` over `vsock:5125` (gives phantom tokens, Selective MITM & allowlist even in Offline mode).
+    var useHostProxy: Bool = true
 
     static var defaultCPUCount: Int {
         let host = ProcessInfo.processInfo.processorCount
@@ -324,7 +326,8 @@ struct PrivateVMConfig: Codable, Equatable, Sendable {
         sharedHostReadOnly: Bool = true,
         dockerfilePath: String = "",
         autoDetectDockerfile: Bool = true,
-        dockerfileCopyContext: Bool = true
+        dockerfileCopyContext: Bool = true,
+        useHostProxy: Bool = true
     ) {
         self.cpuCount = cpuCount
         self.memoryMB = memoryMB
@@ -335,6 +338,7 @@ struct PrivateVMConfig: Codable, Equatable, Sendable {
         self.dockerfilePath = dockerfilePath
         self.autoDetectDockerfile = autoDetectDockerfile
         self.dockerfileCopyContext = dockerfileCopyContext
+        self.useHostProxy = useHostProxy
     }
 
     init(from decoder: Decoder) throws {
@@ -348,6 +352,7 @@ struct PrivateVMConfig: Codable, Equatable, Sendable {
         self.dockerfilePath = try c.decodeIfPresent(String.self, forKey: .dockerfilePath) ?? ""
         self.autoDetectDockerfile = try c.decodeIfPresent(Bool.self, forKey: .autoDetectDockerfile) ?? true
         self.dockerfileCopyContext = try c.decodeIfPresent(Bool.self, forKey: .dockerfileCopyContext) ?? true
+        self.useHostProxy = try c.decodeIfPresent(Bool.self, forKey: .useHostProxy) ?? true
     }
 }
 
@@ -462,7 +467,13 @@ struct VaultSecretEntry: Codable, Equatable, Identifiable, Sendable {
         Preset(label: "OpenAI", envVar: "OPENAI_API_KEY", allowedHosts: ["api.openai.com"], baseURLVar: "OPENAI_BASE_URL", baseURLPathPrefix: "/v1"),
         Preset(label: "OpenRouter", envVar: "OPENROUTER_API_KEY", allowedHosts: ["openrouter.ai"], baseURLVar: "OPENROUTER_BASE_URL", baseURLPathPrefix: "/api/v1"),
         Preset(label: "Gemini", envVar: "GEMINI_API_KEY", allowedHosts: ["generativelanguage.googleapis.com"], baseURLVar: "GOOGLE_GEMINI_BASE_URL", baseURLPathPrefix: ""),
-        Preset(label: "GitHub", envVar: "GITHUB_TOKEN", allowedHosts: ["api.github.com", "github.com"], baseURLVar: "", baseURLPathPrefix: ""),
+        Preset(label: "xAI", envVar: "XAI_API_KEY", allowedHosts: ["api.x.ai"], baseURLVar: "XAI_BASE_URL", baseURLPathPrefix: "/v1"),
+        Preset(label: "GitHub", envVar: "GH_TOKEN", allowedHosts: ["github.com", "api.github.com"], baseURLVar: "", baseURLPathPrefix: ""),
+        Preset(label: "npm", envVar: "NPM_TOKEN", allowedHosts: ["registry.npmjs.org"], baseURLVar: "", baseURLPathPrefix: ""),
+        Preset(label: "Vercel", envVar: "VERCEL_TOKEN", allowedHosts: ["api.vercel.com"], baseURLVar: "", baseURLPathPrefix: ""),
+        Preset(label: "Fly.io", envVar: "FLY_API_TOKEN", allowedHosts: ["api.fly.io", "api.machines.dev"], baseURLVar: "", baseURLPathPrefix: ""),
+        Preset(label: "Stripe", envVar: "STRIPE_API_KEY", allowedHosts: ["api.stripe.com"], baseURLVar: "", baseURLPathPrefix: ""),
+        Preset(label: "Cloudflare", envVar: "CLOUDFLARE_API_TOKEN", allowedHosts: ["api.cloudflare.com"], baseURLVar: "", baseURLPathPrefix: ""),
     ]
 }
 
@@ -473,11 +484,26 @@ struct SecretsNetworkConfig: Codable, Equatable, Sendable {
     var egressMode: EgressNetworkMode = .full
     /// Force all outbound traffic through `boobox-proxy` via Seatbelt even in `Full` mode (automatically on for Allowlist/Offline).
     var strictProxyRouting: Bool = false
+    /// Intercept TLS ONLY on hosts bound to an active Vault secret so HTTPS tools (`git`, `npm`, hardcoded SDKs,
+    /// Linux VMs, and macOS Go CLIs when Login Keychain CA is trusted) work with phantom tokens and zero Base-URL hacks.
+    var selectiveMITMEnabled: Bool = true
+    /// Set once the user imports or dismisses the first-run Host Credential Import banner.
+    var hasCompletedCredentialOnboarding: Bool = false
     /// Additional allowed hostnames/wildcards when `egressMode == .allowlist` (e.g. `api.stripe.com`, `*.vercel.com`).
     var customAllowedDomains: [String] = []
-    /// Vault secret metadata (real values stay in macOS Keychain or 1Password, never in config.json).
+    /// Vault secret metadata (real values stay in Host Vault `~/boo_box/vault/` or 1Password, never in config.json).
     var secrets: [VaultSecretEntry] = []
 
+    /// Hosts commonly hit by macOS Go CLIs (`gh`, `fly`, `stripe`, `supabase`) which ignore `SSL_CERT_FILE`
+    /// on Darwin unless `proxy-ca.crt` is trusted in Login Keychain. Always MITM-eligible inside Private Linux VMs!
+    static let macOSGoCLIHosts: Set<String> = [
+        "api.github.com",
+        "api.fly.io",
+        "api.machines.dev",
+        "api.stripe.com",
+        "api.supabase.com",
+        "api.cloudflare.com",
+    ]
     var requiresSeatbeltNetworkLock: Bool {
         switch egressMode {
         case .offline, .allowlist:
@@ -538,12 +564,16 @@ struct SecretsNetworkConfig: Codable, Equatable, Sendable {
         proxyEnabled: Bool = true,
         egressMode: EgressNetworkMode = .full,
         strictProxyRouting: Bool = false,
+        selectiveMITMEnabled: Bool = true,
+        hasCompletedCredentialOnboarding: Bool = false,
         customAllowedDomains: [String] = [],
         secrets: [VaultSecretEntry] = []
     ) {
         self.proxyEnabled = proxyEnabled
         self.egressMode = egressMode
         self.strictProxyRouting = strictProxyRouting
+        self.selectiveMITMEnabled = selectiveMITMEnabled
+        self.hasCompletedCredentialOnboarding = hasCompletedCredentialOnboarding
         self.customAllowedDomains = customAllowedDomains
         self.secrets = secrets
     }
@@ -553,6 +583,8 @@ struct SecretsNetworkConfig: Codable, Equatable, Sendable {
         self.proxyEnabled = try c.decodeIfPresent(Bool.self, forKey: .proxyEnabled) ?? true
         self.egressMode = try c.decodeIfPresent(EgressNetworkMode.self, forKey: .egressMode) ?? .full
         self.strictProxyRouting = try c.decodeIfPresent(Bool.self, forKey: .strictProxyRouting) ?? false
+        self.selectiveMITMEnabled = try c.decodeIfPresent(Bool.self, forKey: .selectiveMITMEnabled) ?? true
+        self.hasCompletedCredentialOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedCredentialOnboarding) ?? false
         self.customAllowedDomains = try c.decodeIfPresent([String].self, forKey: .customAllowedDomains) ?? []
         self.secrets = try c.decodeIfPresent([VaultSecretEntry].self, forKey: .secrets) ?? []
     }

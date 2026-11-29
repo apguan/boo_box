@@ -32,8 +32,13 @@
  *        0x02 RESIZE - 4 bytes: [rows: u16 BE][cols: u16 BE] (host -> guest)
  *        0x03 EXIT   - 1 byte:  [exit_code: u8] (guest -> host)
  */
-#define PTY_VSOCK_PORT 5123
-#define FWD_VSOCK_PORT 5124
+#define PTY_VSOCK_PORT      5123
+#define FWD_VSOCK_PORT      5124
+#define PROXY_VSOCK_PORT    5125
+#define PROXY_GUEST_TCP_PORT 18080
+#ifndef VMADDR_CID_HOST
+#define VMADDR_CID_HOST     2
+#endif
 #define MSG_DATA   0x01
 #define MSG_RESIZE 0x02
 #define MSG_EXIT   0x03
@@ -327,7 +332,8 @@ static void scan_proc_net_tcp(const char *path, uint16_t *ports, size_t *count, 
         if (!colon) continue;
         unsigned int port = 0;
         if (sscanf(colon + 1, "%x", &port) != 1 || port == 0 || port > 65535) continue;
-
+        /* Skip internal host-proxy loopback relay port so it never appears as a web preview pill */
+        if (port == PROXY_GUEST_TCP_PORT) continue;
         int exists = 0;
         for (size_t i = 0; i < *count; i++) {
             if (ports[i] == (uint16_t)port) {
@@ -370,6 +376,48 @@ static int connect_guest_tcp(uint16_t port) {
         close(fd6);
     }
     return -1;
+}
+
+static void splice_fds(int fd_a, int fd_b) {
+    uint8_t buf[32768];
+    int a_eof = 0;
+    int b_eof = 0;
+    while (!a_eof || !b_eof) {
+        struct pollfd pfds[2];
+        pfds[0].fd = a_eof ? -1 : fd_a;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pfds[1].fd = b_eof ? -1 : fd_b;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+
+        int rc = poll(pfds, 2, 30000);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+
+        if (!a_eof && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = read(fd_a, buf, sizeof(buf));
+            if (n > 0) {
+                if (write_all(fd_b, buf, (size_t)n) < 0) break;
+            } else {
+                a_eof = 1;
+                (void)shutdown(fd_b, SHUT_WR);
+            }
+        }
+
+        if (!b_eof && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = read(fd_b, buf, sizeof(buf));
+            if (n > 0) {
+                if (write_all(fd_a, buf, (size_t)n) < 0) break;
+            } else {
+                b_eof = 1;
+                (void)shutdown(fd_a, SHUT_WR);
+            }
+        }
+    }
 }
 
 static void handle_fwd_session(int vsock_fd) {
@@ -427,49 +475,30 @@ static void handle_fwd_session(int vsock_fd) {
         return;
     }
 
-    /* Full-duplex TCP <-> vsock splice with clean half-close (SHUT_WR) propagation */
-    uint8_t buf[32768];
-    int vsock_eof = 0;
-    int tcp_eof = 0;
-    while (!vsock_eof || !tcp_eof) {
-        struct pollfd pfds[2];
-        pfds[0].fd = vsock_eof ? -1 : vsock_fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
-        pfds[1].fd = tcp_eof ? -1 : tcp_fd;
-        pfds[1].events = POLLIN;
-        pfds[1].revents = 0;
-
-        int rc = poll(pfds, 2, 30000);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (rc == 0) continue;
-
-        if (!vsock_eof && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = read(vsock_fd, buf, sizeof(buf));
-            if (n > 0) {
-                if (write_all(tcp_fd, buf, (size_t)n) < 0) break;
-            } else {
-                vsock_eof = 1;
-                (void)shutdown(tcp_fd, SHUT_WR);
-            }
-        }
-
-        if (!tcp_eof && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
-            ssize_t n = read(tcp_fd, buf, sizeof(buf));
-            if (n > 0) {
-                if (write_all(vsock_fd, buf, (size_t)n) < 0) break;
-            } else {
-                tcp_eof = 1;
-                (void)shutdown(vsock_fd, SHUT_WR);
-            }
-        }
-    }
-
+    splice_fds(vsock_fd, tcp_fd);
     close(tcp_fd);
     close(vsock_fd);
+}
+
+static void handle_proxy_tunnel(int client_fd) {
+    int vsock_fd = socket(AF_VSOCK, SOCK_STREAM, 0);
+    if (vsock_fd < 0) {
+        close(client_fd);
+        return;
+    }
+    struct sockaddr_vm haddr;
+    memset(&haddr, 0, sizeof(haddr));
+    haddr.svm_family = AF_VSOCK;
+    haddr.svm_cid = VMADDR_CID_HOST;
+    haddr.svm_port = PROXY_VSOCK_PORT;
+    if (connect(vsock_fd, (struct sockaddr *)&haddr, sizeof(haddr)) < 0) {
+        close(vsock_fd);
+        close(client_fd);
+        return;
+    }
+    splice_fds(client_fd, vsock_fd);
+    close(vsock_fd);
+    close(client_fd);
 }
 
 static void mount_fs(const char *src, const char *dst, const char *fstype, unsigned long flags, const char *opts) {
@@ -488,12 +517,12 @@ static void bootstrap_guest_os(void) {
     mkdir("/root", 0700);
     mkdir("/workspace", 0755);
 
-    /* Optional VirtioFS workspace mount (succeeds silently when host shares "workspace") */
-    (void)mount("workspace", "/workspace", "virtiofs", 0, NULL);
-
     (void)sethostname("boobox", 6);
 
-    /* Bring up loopback and DHCP on eth0 asynchronously so vsock accepts connections immediately */
+    /* Bring up loopback synchronously so 127.0.0.1:18080 proxy relay binds cleanly before BOOBOX_READY */
+    (void)system("ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null");
+
+    /* Bring up eth0 DHCP asynchronously (NAT mode only; harmless no-op in Offline mode) */
     pid_t net_pid = fork();
     if (net_pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
@@ -503,7 +532,6 @@ static void bootstrap_guest_os(void) {
             dup2(devnull, 2);
             close(devnull);
         }
-        (void)system("ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null");
         (void)system("ip link set eth0 up 2>/dev/null && udhcpc -i eth0 -b -q -n -t 3 2>/dev/null");
         _exit(0);
     }
@@ -558,21 +586,39 @@ int main(void) {
             fwd_fd = -1;
         }
     }
+    /* Local guest TCP listener (127.0.0.1:18080) relayed to host boobox-proxy over vsock:5125 */
+    int proxy_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (proxy_fd >= 0) {
+        int one = 1;
+        (void)setsockopt(proxy_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in paddr;
+        memset(&paddr, 0, sizeof(paddr));
+        paddr.sin_family = AF_INET;
+        paddr.sin_port = htons(PROXY_GUEST_TCP_PORT);
+        paddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(proxy_fd, (struct sockaddr *)&paddr, sizeof(paddr)) < 0 || listen(proxy_fd, 64) < 0) {
+            close(proxy_fd);
+            proxy_fd = -1;
+        }
+    }
 
     /* Announce readiness on hvc0 console for host observability */
     const char *ready_msg = "BOOBOX_READY\n";
     (void)write(1, ready_msg, strlen(ready_msg));
 
     for (;;) {
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         pfds[0].fd = listen_fd;
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
         pfds[1].fd = fwd_fd;
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
+        pfds[2].fd = proxy_fd;
+        pfds[2].events = POLLIN;
+        pfds[2].revents = 0;
 
-        int rc = poll(pfds, fwd_fd >= 0 ? 2 : 1, -1);
+        int rc = poll(pfds, 3, -1);
         if (rc < 0) {
             if (errno == EINTR) continue;
             usleep(10000);
@@ -586,6 +632,7 @@ int main(void) {
                 if (worker == 0) {
                     close(listen_fd);
                     if (fwd_fd >= 0) close(fwd_fd);
+                    if (proxy_fd >= 0) close(proxy_fd);
                     handle_pty_session(client_fd);
                     _exit(0);
                 }
@@ -600,7 +647,23 @@ int main(void) {
                 if (worker == 0) {
                     close(listen_fd);
                     close(fwd_fd);
+                    if (proxy_fd >= 0) close(proxy_fd);
                     handle_fwd_session(client_fd);
+                    _exit(0);
+                }
+                close(client_fd);
+            }
+        }
+
+        if (proxy_fd >= 0 && (pfds[2].revents & POLLIN)) {
+            int client_fd = accept(proxy_fd, NULL, NULL);
+            if (client_fd >= 0) {
+                pid_t worker = fork();
+                if (worker == 0) {
+                    close(listen_fd);
+                    if (fwd_fd >= 0) close(fwd_fd);
+                    close(proxy_fd);
+                    handle_proxy_tunnel(client_fd);
                     _exit(0);
                 }
                 close(client_fd);

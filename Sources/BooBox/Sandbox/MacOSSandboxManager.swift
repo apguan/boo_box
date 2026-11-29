@@ -1791,6 +1791,7 @@ final class MacOSSandboxManager: @unchecked Sendable {
             (literal "\(realHome)/boo_box/sessions")
             (literal "\(sbplEscape(BooBoxPaths.rootDirURL.path))")
             (literal "\(sbplEscape(sessionsRootURL.path))")
+            (literal "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("run").path))")
             (literal "\(sessionPath)")
             (literal "\(realHome)/Library")
             (literal "\(realHome)/Library/Application Support")
@@ -1810,6 +1811,8 @@ final class MacOSSandboxManager: @unchecked Sendable {
             (subpath "\(sessionPath)/workspace")
             (subpath "\(sessionPath)/.home")
             (subpath "\(sessionPath)/.tmp")
+            (literal "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("run/proxy-ca.crt").path))")
+            (literal "\(sbplEscape(BooBoxPaths.rootDirURL.appendingPathComponent("run/ca-bundle.pem").path))")
             (subpath "\(realHome)/.cargo/bin")
             (subpath "\(realHome)/.rustup")
             (subpath "\(realHome)/.bun/bin")
@@ -2171,6 +2174,24 @@ final class MacOSSandboxManager: @unchecked Sendable {
             config: cfg,
             overrides: sandbox.overrides
         )
+        // Inject Vault phantom tokens, Base-URL routes, and Selective-MITM CA env vars into `.boobox-env.sh`
+        // so already-open shells hot-reload newly imported credentials immediately, and phantom tokens ALWAYS
+        // replace plaintext Connection tokens whenever covered by the sidecar proxy!
+        let proxyResult = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides)
+        let proxyEnv = proxyResult.env
+        let phantomVars = proxyResult.phantomEnvVars
+        for key in proxyEnv.keys.sorted() {
+            guard let val = proxyEnv[key] else { continue }
+            if let idx = mergedEnv.firstIndex(where: { $0.key == key }) {
+                // Phantom Vault token takes strict priority over plaintext Connections token!
+                if phantomVars.contains(key) {
+                    mergedEnv[idx] = (key: key, value: val)
+                }
+            } else {
+                mergedEnv.append((key: key, value: val))
+            }
+        }
+
         let explicitEntries = cfg.ephemeralSetup.injectEnvIntoMacSandbox ? cfg.ephemeralSetup.cleanedEnvVars : []
         for entry in explicitEntries {
             if let idx = mergedEnv.firstIndex(where: { $0.key == entry.key }) {
@@ -2188,13 +2209,22 @@ final class MacOSSandboxManager: @unchecked Sendable {
             lines.append("export \(pair.key)='\(escaped)'")
         }
 
+        // Auto-generate sandbox-local `~/.npmrc` when `NPM_TOKEN` is active so `npm` authenticates seamlessly
+        // with the worthless phantom token via Selective MITM on `registry.npmjs.org`!
+        let npmrcURL = homeDir.appendingPathComponent(".npmrc")
+        if activeKeys.contains("NPM_TOKEN") {
+            let npmrcBody = "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n"
+            try? npmrcBody.write(to: npmrcURL, atomically: true, encoding: .utf8)
+            chmod(npmrcURL.path, 0o600)
+        } else {
+            try? fm.removeItem(at: npmrcURL)
+        }
+
         // Build dynamic GIT_CONFIG_COUNT entries:
-        // - When GitHub is connected: wire session-local `boobox-git-cred` helper (clears host osxkeychain first).
-        // - For CoW Overlay sessions: set `core.checkStat=minimal` + `core.trustctime=false` so the first `git status`
-        //   on large repos (30k–500k files) compares (mtime, size) instead of re-hashing every tracked file on
-        //   APFS->NFS inode mismatch (~20x faster cold `git status`).
+        // - When GitHub is connected (via Phantom Vault or Connections): wire session-local `boobox-git-cred` helper.
+        // - For CoW Overlay sessions: set `core.checkStat=minimal` + `core.trustctime=false` (~20x faster cold `git status`).
         var gitConfigPairs: [(String, String)] = []
-        if activeKeys.contains("GH_TOKEN") {
+        if activeKeys.contains("GH_TOKEN") || activeKeys.contains("GITHUB_TOKEN") {
             let helperCmd = "!\(gitCredShimURL.path)"
             gitConfigPairs.append(("credential.https://github.com.helper", ""))
             gitConfigPairs.append(("credential.https://github.com.helper", helperCmd))
@@ -2216,7 +2246,7 @@ final class MacOSSandboxManager: @unchecked Sendable {
         } else {
             lines.append("unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2 GIT_CONFIG_KEY_3 GIT_CONFIG_VALUE_3 GIT_CONFIG_KEY_4 GIT_CONFIG_VALUE_4 GIT_CONFIG_KEY_5 GIT_CONFIG_VALUE_5")
         }
-        // Explicitly unset any known connection env vars that are currently disconnected so live shells drop them immediately.
+        // Explicitly unset any disconnected Connection env vars that are NOT active in Vault or Connections.
         var managedKeys: [String] = []
         for preset in ConnectionsManager.connectionPresets {
             if !activeKeys.contains(preset.envVar) { managedKeys.append(preset.envVar) }

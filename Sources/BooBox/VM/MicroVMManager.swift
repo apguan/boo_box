@@ -61,6 +61,7 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     let instanceDir: URL
     let rootfsURL: URL
     let socketPath: String
+    let vmSessionShortID: String
 
     private let vmQueue: DispatchQueue
     private let acceptQueue: DispatchQueue
@@ -222,9 +223,77 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     private let logLock = NSLock()
     private static let guestPTYPort: UInt32 = 5123
     private static let guestFwdPort: UInt32 = 5124
+    private static let hostProxyVsockPort: UInt32 = 5125
+    private static let guestProxyTCPPort: UInt16 = 18080
+
+    private final class ProxyVsockDelegate: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+        let getHostProxyPort: @Sendable () -> UInt16?
+
+        init(getHostProxyPort: @escaping @Sendable () -> UInt16?) {
+            self.getHostProxyPort = getHostProxyPort
+        }
+
+        func listener(
+            _ listener: VZVirtioSocketListener,
+            shouldAcceptNewConnection connection: VZVirtioSocketConnection,
+            from socketDevice: VZVirtioSocketDevice
+        ) -> Bool {
+            guard let port = getHostProxyPort(), port > 0 else { return false }
+            let vfd = connection.fileDescriptor
+            nonisolated(unsafe) let retainedConn = connection
+            DispatchQueue.global(qos: .userInitiated).async {
+                let tcpFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+                guard tcpFD >= 0 else {
+                    retainedConn.close()
+                    return
+                }
+                var sa = sockaddr_in()
+                sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                sa.sin_family = sa_family_t(AF_INET)
+                sa.sin_port = port.bigEndian
+                sa.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
+                let ok = withUnsafePointer(to: &sa) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { s in
+                        Darwin.connect(tcpFD, s, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                    }
+                }
+                guard ok else {
+                    Darwin.close(tcpFD)
+                    retainedConn.close()
+                    return
+                }
+
+                let g = DispatchGroup()
+                g.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { g.leave() }
+                    SandboxVM.pump(from: vfd, to: tcpFD)
+                    _ = Darwin.shutdown(tcpFD, SHUT_WR)
+                }
+                g.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { g.leave() }
+                    SandboxVM.pump(from: tcpFD, to: vfd)
+                    _ = Darwin.shutdown(vfd, SHUT_WR)
+                }
+                g.notify(queue: .global(qos: .utility)) {
+                    Darwin.close(tcpFD)
+                    withExtendedLifetime(retainedConn) {
+                        retainedConn.close()
+                    }
+                }
+            }
+            return true
+        }
+    }
+
+    private var proxyVsockListener: VZVirtioSocketListener?
+    private var proxyVsockDelegate: ProxyVsockDelegate?
+    private var useHostProxy = true
     init(id: UUID, assets: GuestAssets, overrides: SandboxOverrideConfig = .default) throws {
         self.id = id
         self.overrides = overrides
+        self.vmSessionShortID = "vm-\(id.uuidString.prefix(8).lowercased())"
         self.vmQueue = DispatchQueue(label: "dev.boo-box.vm.\(id.uuidString)")
         self.acceptQueue = DispatchQueue(label: "dev.boo-box.vm-accept.\(id.uuidString)", qos: .userInitiated)
 
@@ -292,6 +361,7 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
 
         // Optional NAT network device (omitted in Offline mode for pure hypervisor air-gap)
         self.isOfflineMode = (vmCfg.networkMode == .offline)
+        self.useHostProxy = vmCfg.useHostProxy
         if vmCfg.networkMode == .nat {
             let netDevice = VZVirtioNetworkDeviceConfiguration()
             netDevice.attachment = VZNATNetworkDeviceAttachment()
@@ -368,6 +438,16 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             machine.delegate = self
             self.vm = machine
             self.socketDevice = machine.socketDevices.first as? VZVirtioSocketDevice
+            if self.useHostProxy, let sockDev = self.socketDevice {
+                let delegate = ProxyVsockDelegate {
+                    SecretsVaultManager.shared.currentProxyPort ?? SecretsVaultManager.shared.startIfNeeded()
+                }
+                let listener = VZVirtioSocketListener()
+                listener.delegate = delegate
+                sockDev.setSocketListener(listener, forPort: Self.hostProxyVsockPort)
+                self.proxyVsockDelegate = delegate
+                self.proxyVsockListener = listener
+            }
 
             machine.start { [weak self] result in
                 guard let self else { return }
@@ -416,11 +496,19 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     /// Runs configured Dockerfile setup, custom startup script, and optional opted-in env vars
     /// inside a fresh Private VM over an internal vsock session.
     private func runConfiguredProvisioningIfNeeded() {
-        let setup = BooBoxConfigManager.currentSnapshot().applying(overrides: overrides).ephemeralSetup
+        let effectiveCfg = BooBoxConfigManager.currentSnapshot().applying(overrides: overrides)
+        let setup = effectiveCfg.ephemeralSetup
         let customScript = setup.privateVMSetupScript.trimmingCharacters(in: .whitespacesAndNewlines)
         let vmEnvVars = setup.injectEnvIntoPrivateVM ? setup.cleanedEnvVars : []
+        let vmProxy = useHostProxy
+            ? SecretsVaultManager.shared.vmProxyEnvironment(
+                for: vmSessionShortID,
+                overrides: overrides,
+                guestProxyPort: Self.guestProxyTCPPort
+            )
+            : nil
         let dockerfile = parsedDockerfile
-        guard hasSharedHostMount || dockerfile != nil || !customScript.isEmpty || !vmEnvVars.isEmpty else { return }
+        guard hasSharedHostMount || dockerfile != nil || !customScript.isEmpty || !vmEnvVars.isEmpty || vmProxy != nil else { return }
 
         var scriptLines: [String] = [
             "#!/bin/sh",
@@ -433,6 +521,32 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         if hasSeparateDockerfileContextMount {
             scriptLines.append("mkdir -p /mnt/context && mount -t virtiofs boobox_dfctx /mnt/context -o ro 2>/dev/null || mount -t virtiofs boobox_dfctx /mnt/context 2>/dev/null || true")
         }
+        if let vmProxy {
+            // Install boo_box local proxy public CA into Linux system trust store so curl, git, gh, node, bun, python, Go, etc. trust Selective MITM natively!
+            if let caPEM = vmProxy.caCertPEM, !caPEM.isEmpty {
+                let caB64 = Data(caPEM.utf8).base64EncodedString()
+                scriptLines.append("mkdir -p /usr/local/share/ca-certificates /etc/ssl/certs")
+                scriptLines.append("echo '\(caB64)' | base64 -d > /usr/local/share/ca-certificates/boobox-proxy.crt")
+                scriptLines.append("grep -q 'boo_box Local Proxy CA' /etc/ssl/certs/ca-certificates.crt 2>/dev/null || (printf '\\n# boo_box Local Proxy CA\\n' >> /etc/ssl/certs/ca-certificates.crt && cat /usr/local/share/ca-certificates/boobox-proxy.crt >> /etc/ssl/certs/ca-certificates.crt)")
+            }
+            let proxyEnvBody = vmProxy.env.keys.sorted().compactMap { key -> String? in
+                guard let val = vmProxy.env[key] else { return nil }
+                let escaped = val.replacingOccurrences(of: "'", with: "'\\''")
+                return "export \(key)='\(escaped)'"
+            }.joined(separator: "\n") + "\n"
+            let proxyEnvB64 = Data(proxyEnvBody.utf8).base64EncodedString()
+            scriptLines.append("echo '\(proxyEnvB64)' | base64 -d > /root/.boobox-proxy-env.sh && chmod 600 /root/.boobox-proxy-env.sh")
+            scriptLines.append("mkdir -p /etc/profile.d && cp /root/.boobox-proxy-env.sh /etc/profile.d/boobox-proxy.sh && chmod 644 /etc/profile.d/boobox-proxy.sh")
+            scriptLines.append("grep -q '.boobox-proxy-env.sh' /root/.zshrc 2>/dev/null || printf '\\n[ -f /root/.boobox-proxy-env.sh ] && source /root/.boobox-proxy-env.sh\\n' >> /root/.zshrc")
+            scriptLines.append(". /root/.boobox-proxy-env.sh")
+            if vmProxy.env["NPM_TOKEN"] != nil {
+                scriptLines.append("printf '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\\n' > /root/.npmrc && chmod 600 /root/.npmrc")
+            }
+            if vmProxy.env["GH_TOKEN"] != nil {
+                scriptLines.append("printf '#!/bin/sh\\n[ \"$1\" = \"get\" ] && printf \"protocol=https\\\\nhost=github.com\\\\nusername=x-access-token\\\\npassword=%%s\\\\n\\\\n\" \"$GH_TOKEN\"\\n' > /usr/local/bin/boobox-git-cred && chmod 755 /usr/local/bin/boobox-git-cred")
+                scriptLines.append("git config --global credential.https://github.com.helper '!/usr/local/bin/boobox-git-cred' 2>/dev/null || true")
+            }
+        }
         if !vmEnvVars.isEmpty {
             let envBody = vmEnvVars.map { pair in
                 let escaped = pair.value.replacingOccurrences(of: "'", with: "'\\''")
@@ -443,6 +557,7 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             scriptLines.append("grep -q '.boobox-env.sh' /root/.zshrc 2>/dev/null || printf '\\n[ -f /root/.boobox-env.sh ] && source /root/.boobox-env.sh\\n' >> /root/.zshrc")
             scriptLines.append(". /root/.boobox-env.sh")
         }
+        let hasProxyInternet = (vmProxy != nil && effectiveCfg.secretsNetwork.egressMode != .offline)
         if !isOfflineMode && (dockerfile != nil || !customScript.isEmpty) {
             scriptLines.append("for i in 1 2 3 4 5 6 7 8 9 10 11 12; do ip route 2>/dev/null | grep -q default && break; sleep 0.4; done")
         }
@@ -455,7 +570,7 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             } else {
                 ctxPoint = nil
             }
-            scriptLines.append(dockerfile.generateProvisioningScript(contextMountPoint: ctxPoint, isOffline: isOfflineMode))
+            scriptLines.append(dockerfile.generateProvisioningScript(contextMountPoint: ctxPoint, isOffline: isOfflineMode && !hasProxyInternet))
         }
         if hasSeparateDockerfileContextMount {
             // Immediately unmount temporary read-only COPY context so air-gapped VMs retain zero host mounts
@@ -899,6 +1014,7 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         consoleReadHandle?.readabilityHandler = nil
         consoleReadHandle = nil
         stopAllPortForwards()
+        SecretsVaultManager.shared.unregisterSession(vmSessionShortID)
 
         if listenFD >= 0 {
             close(listenFD)
@@ -909,6 +1025,9 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         nonisolated(unsafe) let machine = vm
         let dir = instanceDir
         vmQueue.async { [weak self] in
+            self?.socketDevice?.removeSocketListener(forPort: Self.hostProxyVsockPort)
+            self?.proxyVsockListener = nil
+            self?.proxyVsockDelegate = nil
             if let machine, machine.canStop {
                 machine.stop { _ in
                     try? FileManager.default.removeItem(at: dir)

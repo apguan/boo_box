@@ -17,13 +17,12 @@ Running autonomous coding agents directly in an unsandboxed terminal gives promp
 `boo_box` provides **local, zero-Docker agent guardrails** at native Ghostty Metal GPU speed:
 - **Three execution modes in one terminal:**
   1. **macOS Sandbox (default, `⌘T` / `boo .`):** Kernel-enforced macOS Seatbelt (`sandbox-exec`) with a per-session `$HOME` (`~/boo_box/sessions/<id>/`) and **~20 ms $O(1)$ Instant CoW Overlay** (`boobox-overlay`) — or optional APFS `clonefile(2)` snapshot (`boobox-clone`). Agents can edit or `rm -rf` freely without ever modifying your real repo or host files.
-  2. **Private Linux MicroVM (`⇧⌘N`):** Ephemeral Apple Silicon `arm64` Linux microVM via Apple's `Virtualization.framework` (`vmlinux-arm64` + APFS-cloned Alpine `rootfs.ext4`, 1-slot warm VM pool, multi-PTY over `vsock:5123`, automatic per-VM **`vsock:5124` TCP port forwarding** with zero port collisions even in `Offline` mode, and native **`Dockerfile` / `Containerfile` setup** with zero Docker daemon required). Zero Mac filesystem access by default; wiped on close.
+  2. **Private Linux MicroVM (`⇧⌘N`):** Ephemeral Apple Silicon `arm64` Linux microVM via Apple's `Virtualization.framework` (`vmlinux-arm64` + APFS-cloned Alpine `rootfs.ext4`, 1-slot warm VM pool, multi-PTY over `vsock:5123`, automatic per-VM **`vsock:5124` TCP port forwarding**, **`vsock:5125` host secrets proxy relay** so even `Offline` 0-NIC VMs get allowlisted APIs + phantom tokens, and native **`Dockerfile` / `Containerfile` setup** with zero Docker daemon required). Zero Mac filesystem access by default; wiped on close.
   3. **Raw Host Shell (`⌥⌘T`):** Explicit unsandboxed escape hatch with an unmistakable red warning header.
-- **Seatbelt-Denied Host Vault & Egress Proxy Sidecar (`boobox-proxy`):**
-  - Real API keys, GitHub tokens, and OAuth credentials stay **only on the host** in the Seatbelt-denied **Host Vault** (`~/boo_box/vault/`, `0700`/`0600`, zero Keychain ACL prompts across rebuilds/updates) or **1Password (`op://`)** — never written to `config.json` or sandbox files.
-  - Sandboxes only receive worthless phantom tokens (`bbx_ph_...`) and Base-URL routes swapped at `boobox-proxy` strictly for bound hosts, with response scrubbing and active exfiltration blocking (`403 leak_blocked`).
-  - Three outbound network policies (`Full (Vault Protected)`, `Dev Allowlist`, `Offline (Air-gapped)`), enforced at the kernel level via Seatbelt + direct DNS (`/var/run/mDNSResponder`) blocking.
-- **Per-Sandbox Overrides (`⌥⌘,` or sidebar `…` popup):** Override network policy, Vault secret subsets, env vars, shared toolchains, host capabilities, per-process kernel `rlimit` / `nice` caps, and Private VM vCPU / RAM / NAT-or-Offline / VirtioFS `/mnt/host` shares / custom `Dockerfile` setup individually per session.
+- **Seatbelt-Denied Host Vault, 1-Click Mac Importer & Selective-MITM Proxy (`boobox-proxy` v2):**
+  - **1-Click Host Credential Import:** Pulls existing LLM API keys (shell env / `~/.zshrc`), `gh`, `~/.npmrc`, Vercel, Fly.io, Stripe, and Cloudflare logins into the Seatbelt-denied **Host Vault** (`~/boo_box/vault/`, `0700`/`0600`, Time Machine excluded) or **1Password (`op://`)** — so every sandbox and Linux VM starts logged in with zero manual per-tab login.
+  - **Per-Tab Unique Phantom Tokens & Selective TLS MITM:** Every tab receives its own cryptographic proxy token (`407` on missing/invalid auth) and unique `bbx_ph_...` phantom tokens revoked on close. `boobox-proxy` selectively terminates TLS (in-memory BoringSSL + local ECDSA CA, zero Keychain changes by default + 1-click opt-in Login Keychain trust for macOS Go/native CLIs like `gh`/`fly`/`stripe`) **only** on secret-bound hosts — swapping Bearer & Basic-Auth (`git`) headers, blocking cross-origin `302` leaks, filtering post-DNS SSRF IPs, locking `CONNECT` to port `443`, scrubbing split-chunk responses, and hard-blocking exfiltration (`403 leak_blocked`).
+  - Three outbound network policies (`Full (Vault Protected)`, `Dev Allowlist`, `Offline (Air-gapped)`), enforced at the kernel level via Seatbelt + direct DNS (`/var/run/mDNSResponder`) blocking, and bridged into Private Linux VMs over `vsock:5125`.
 - **Global Sandbox Environment (`~/boo_box/env`):** Run arbitrary install scripts (`curl … | sh`, `npm i -g`, `bun add -g`, `uv tool install`, `go install`, `cargo install`, etc.) inside Seatbelt targeting `~/boo_box/env`, with automatic executable directory discovery added to sandbox `PATH` across all sessions.
 - **O(1) Instant CoW Overlay (`boobox-overlay`) & Zero-Hang Lifecycle:**
   - Default workspace engine (`boobox-overlay`) mounts any folder — even multi-million-file monorepos or multi-repo directories — in **`~20 ms`** via unprivileged localhost NFSv3 Copy-on-Write (`O_RDONLY | O_NOFOLLOW` host lower layer + isolated `.overlay/upper/` + whiteouts, pipelined TCP RPCs, `READDIR` caching, Git `core.checkStat=minimal`, Seatbelt-blocked localhost port, 128-bit HMAC handles, zero `sudo`/kexts).
@@ -71,19 +70,19 @@ flowchart TB
   subgraph PERSIST["Persistent Host Daemons (Survive App Quits & Auto-Updates)"]
     PTYD["booboxd<br/>(Detached PTY host · 128 KiB replay)"]
     OVL["boobox-overlay<br/>(O(1) ~20 ms NFSv3 CoW · O_RDONLY host lower · .overlay/upper/)"]
-    PROXY["boobox-proxy<br/>(Domain Firewall · Base-URL Phantom Tokens · Leak Blocker)"]
-    VAULT["Host Vault (~/boo_box/vault/ 0700 · Seatbelt-Denied)<br/>+ 1Password (op://)"]
+    PROXY["boobox-proxy v2 (BoringSSL Selective MITM)<br/>Per-Tab Tokens · SSRF/302 Block · Chunk Scrub · Leak Blocker"]
+    VAULT["Host Vault (~/boo_box/vault/ 0700 · Seatbelt-Denied)<br/>1-Click Mac Importer · 1Password (op://) · Local CA Key"]
     VAULT -->|"0600 proxy-ctl.sock"| PROXY
   end
 
   GK -->|"Mode 1: ⌘T / boo ."| PTYD -->|"sandbox-exec (.sandbox.sb)"| SB["macOS Seatbelt Sandbox<br/>Per-session HOME + .boobox-bin shims (git/gh/rm/cp/mktemp)<br/>Per-process rlimits/nice + preexec hot-reload"]
-  GK -->|"Mode 2: ⇧⌘N"| VM["Private Linux MicroVM (Virtualization.framework)<br/>arm64 Linux + APFS-cloned rootfs.ext4<br/>PTY vsock:5123 · Auto Port-Forward vsock:5124"]
+  GK -->|"Mode 2: ⇧⌘N"| VM["Private Linux MicroVM (Virtualization.framework)<br/>arm64 Linux + APFS-cloned rootfs.ext4<br/>PTY vsock:5123 · Port-Fwd vsock:5124 · Proxy vsock:5125"]
   GK -->|"Mode 3: ⌥⌘T"| RAW["Raw Host Shell (red warning chrome)"]
 
   SB <-->|"Kernel NFSv3 mount (localhost port Seatbelt-blocked)"| OVL
   SB -.->|"Optional --clone / --slim"| CLONE["boobox-clone<br/>(APFS clonefile(2) + warm pool + Git delta sync)"]
-  SB <-->|"Loopback proxy + bbx_ph_… phantom tokens"| PROXY
-  SB --- CACHE["~/boo_box/cache (shared pkg caches)"]
+  SB <-->|"Loopback proxy + unique bbx_ph_… phantoms"| PROXY
+  VM <-->|"vsock:5125 → host proxy (even Offline 0-NIC!)"| PROXY
   SB --- ENV["~/boo_box/env (sandboxed global toolchains)"]
 ```
 
@@ -94,10 +93,10 @@ flowchart TB
 | `boo_box` | `Sources/BooBox/` | Native macOS Swift 6 / AppKit + SwiftUI terminal embedding `GhosttyKit 1.4.0`, managing Seatbelt sessions, Private VMs, Host Vault, OAuth 2.1, and IPC |
 | `boobox-overlay` | `Sources/BooBoxOverlay/` | Persistent userspace RFC 1813 NFSv3 Copy-on-Write daemon (`~20 ms` $O(1)$ mounts, pipelined TCP RPCs, `READDIR` cache, HMAC handles, `.env` filtering, whiteouts) |
 | `booboxd` | `Sources/BooBoxDaemon/` | Persistent detached PTY daemon (`~/boo_box/run/booboxd.sock`) keeping live shells & coding agents running across app quits and updates |
-| `boobox-proxy` | `Sources/BooBoxProxy/` | Host-side HTTP/CONNECT egress firewall, per-session policy engine, Base-URL phantom-token injector, SSE streamer, and exfiltration blocker |
+| `boobox-proxy` | `Sources/BooBoxProxy/` | Host-side v2 egress firewall & BoringSSL Selective Per-Host TLS MITM proxy (strict per-session auth, unique phantoms, Basic-Auth swap, SSRF/302 protection, chunk-overlap scrubbing, leak blocker) |
 | `boobox-clone` | `Sources/BooBoxClone/` | Optional APFS `clonefile(2)` project cloner, lock-free warm-pool popper, Git delta sync, and Unix socket IPC client |
 | `boobox-attach` | `Sources/BooBoxAttach/` | Lightweight PTY ↔ Unix-socket ↔ guest `vsock` multiplexer for detached `booboxd` panes and Private Linux MicroVMs |
-| `sbox-init` | `guest/sbox-init.c` | Minimal static PID 1 vsock PTY daemon running inside the Alpine Linux microVM |
+| `sbox-init` | `guest/sbox-init.c` | Minimal static PID 1 vsock PTY (`5123`), port-forward (`5124`), and host-proxy relay (`5125`) daemon running inside the Alpine Linux microVM |
 | `boo` / `boobox-env` | `scripts/boo`, `scripts/boobox-env` | CLI session launcher and sandboxed global environment installer |
 
 ## Screenshots

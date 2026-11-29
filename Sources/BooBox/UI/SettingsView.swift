@@ -432,8 +432,11 @@ private final class SecretsNetworkViewState: ObservableObject {
     @Published var statusIsError = false
     @Published var proxyPort: UInt16?
     @Published var auditEvents: [ProxyAuditEventItem] = []
+    @Published var keychainCATrusted = false
+    @Published var caFingerprint: String?
+    @Published var caBusy = false
+    @Published var showImportSheet = false
 }
-
 private struct SecretsNetworkSettingsTab: View {
     @ObservedObject var configManager: BooBoxConfigManager
     @StateObject private var state = SecretsNetworkViewState()
@@ -533,30 +536,90 @@ private struct SecretsNetworkSettingsTab: View {
                     }
                 }
 
-                // 2. Host Secret Vault
-                SettingsCard(title: "Host Secret Vault (Phantom-Token Injection)") {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Real secrets stay in the host-only Vault (`~/boo_box/vault/`, `0700`, Seatbelt-denied) or 1Password (`op://`) and are NEVER written to `config.json` or sandbox files. Sending a phantom token to any host outside its allowed list is hard-blocked (`403`).")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                // 2. Selective Per-Host TLS MITM & Local Proxy CA
+                SettingsCard(title: "Selective TLS MITM & Local Proxy CA") {
+                    VStack(alignment: .leading, spacing: 11) {
+                        SettingsToggleRow(
+                            title: "Selective TLS MITM for secret-bound hosts",
+                            subtitle: "Intercepts HTTPS ONLY for domains bound to an active Vault secret (e.g. github.com, registry.npmjs.org, api.anthropic.com) so git, npm, curl, Node, Bun, Python, and Private Linux VMs use phantom tokens without Base-URL hacks. All other HTTPS stays raw passthrough.",
+                            isOn: $configManager.config.secretsNetwork.selectiveMITMEnabled
+                        )
 
-                        HStack(spacing: 6) {
-                            Text("Presets:")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
-                            ForEach(VaultSecretEntry.presets) { preset in
-                                Button(preset.label) {
-                                    state.newEnvVar = preset.envVar
-                                    state.newAllowedHosts = preset.allowedHosts.joined(separator: ", ")
-                                    state.newBaseURLVar = preset.baseURLVar
-                                    state.newBaseURLPrefix = preset.baseURLPathPrefix
+                        if configManager.config.secretsNetwork.selectiveMITMEnabled {
+                            Divider()
+                            HStack(alignment: .top, spacing: 10) {
+                                Circle()
+                                    .fill(state.keychainCATrusted ? mintAccent : Color.orange)
+                                    .frame(width: 7, height: 7)
+                                    .padding(.top, 4)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(state.keychainCATrusted
+                                         ? "Local CA trusted in Login Keychain (100% CLI coverage)"
+                                         : "Env-var CA active (git, npm, Node, Bun, Python, curl + all Linux VMs)")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                    Text(state.keychainCATrusted
+                                         ? "macOS Go & native CLIs (gh, fly, stripe, supabase, kubectl) automatically receive phantom tokens via Selective MITM. Private CA key stays Seatbelt-denied in ~/boo_box/vault/."
+                                         : "Zero Keychain changes made. Trusting this Mac's local CA once (Touch ID, no sudo) also unlocks phantom tokens for macOS Go CLIs (gh, fly, stripe, supabase). Linux VMs already trust it natively.")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if let fp = state.caFingerprint, !fp.isEmpty {
+                                        Text("CA SHA-256: \(fp.prefix(16))…\(fp.suffix(8))")
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                    }
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
+                                Spacer(minLength: 8)
+                                if state.keychainCATrusted {
+                                    Button("Remove CA") { removeLocalCAFromKeychain() }
+                                        .controlSize(.small)
+                                        .disabled(state.caBusy)
+                                } else {
+                                    Button("Trust CA…") { trustLocalCAInKeychain() }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(state.caBusy || state.proxyPort == nil)
+                                }
                             }
                         }
+                    }
+                }
 
+                // 3. Host Secret Vault
+                SettingsCard(title: "Host Secret Vault (Phantom-Token Injection)") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("Real secrets stay in the host-only Vault (`~/boo_box/vault/`, `0700`, Seatbelt-denied, Time Machine excluded) or 1Password (`op://`). Each tab gets its own unique phantom token (`bbx_ph_...`) revoked on close.")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button {
+                                state.showImportSheet = true
+                            } label: {
+                                Label("Import from Mac…", systemImage: "square.and.arrow.down")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Quick Presets:")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                            FlowChipLayout(spacing: 5) {
+                                ForEach(VaultSecretEntry.presets) { preset in
+                                    Button(preset.label) {
+                                        state.newEnvVar = preset.envVar
+                                        state.newAllowedHosts = preset.allowedHosts.joined(separator: ", ")
+                                        state.newBaseURLVar = preset.baseURLVar
+                                        state.newBaseURLPrefix = preset.baseURLPathPrefix
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+                            }
+                        }
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 TextField("ENV_VAR (e.g. ANTHROPIC_API_KEY)", text: $state.newEnvVar)
@@ -723,6 +786,15 @@ private struct SecretsNetworkSettingsTab: View {
         .onChange(of: configManager.config.secretsNetwork.proxyEnabled) { _, _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { refreshProxyState() }
         }
+        .sheet(isPresented: $state.showImportSheet) {
+            HostCredentialImportSheet(onImported: { count in
+                if count > 0 {
+                    state.statusMessage = "Imported \(count) credential(s) into Host Vault — active sandboxes hot-reloaded with phantom tokens"
+                    state.statusIsError = false
+                    refreshProxyState()
+                }
+            })
+        }
     }
 
     private var canSaveNewSecret: Bool {
@@ -796,11 +868,61 @@ private struct SecretsNetworkSettingsTab: View {
 
     private func refreshProxyState() {
         state.proxyPort = SecretsVaultManager.shared.currentProxyPort
+        state.caFingerprint = SecretsVaultManager.shared.caFingerprintSHA256
+        DispatchQueue.global(qos: .userInitiated).async {
+            let trusted = SecretsVaultManager.shared.isLocalCATrustedInKeychain(forceRefresh: true)
+            DispatchQueue.main.async {
+                state.keychainCATrusted = trusted
+            }
+        }
         SecretsVaultManager.shared.fetchAuditEvents { events in
             state.auditEvents = events
         }
     }
 
+    private func trustLocalCAInKeychain() {
+        state.caBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try SecretsVaultManager.shared.trustLocalCAInLoginKeychain()
+                DispatchQueue.main.async {
+                    state.caBusy = false
+                    state.keychainCATrusted = true
+                    state.statusMessage = "Local proxy CA trusted in Login Keychain — macOS Go & native CLIs now use phantom tokens"
+                    state.statusIsError = false
+                    BooBoxConfigManager.shared.onSyncLiveEnv?()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    state.caBusy = false
+                    state.statusMessage = error.localizedDescription
+                    state.statusIsError = true
+                }
+            }
+        }
+    }
+
+    private func removeLocalCAFromKeychain() {
+        state.caBusy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try SecretsVaultManager.shared.removeLocalCAFromLoginKeychain()
+                DispatchQueue.main.async {
+                    state.caBusy = false
+                    state.keychainCATrusted = false
+                    state.statusMessage = "Removed local proxy CA from Login Keychain (env-var CA remains active for git, npm, Node, Bun, Python, Linux VMs)"
+                    state.statusIsError = false
+                    BooBoxConfigManager.shared.onSyncLiveEnv?()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    state.caBusy = false
+                    state.statusMessage = error.localizedDescription
+                    state.statusIsError = true
+                }
+            }
+        }
+    }
     private func badgeText(for decision: String) -> String {
         switch decision {
         case "secret_injected": "SECRET"
@@ -816,6 +938,184 @@ private struct SecretsNetworkSettingsTab: View {
         case "leak_blocked": .red
         case "blocked": .orange
         default: .secondary
+        }
+    }
+}
+
+// MARK: - 1-Click Host Credential Import Sheet
+
+@MainActor
+private final class HostCredentialImportState: ObservableObject {
+    @Published var isScanning = true
+    @Published var items: [DiscoveredHostCredential] = []
+    @Published var selectedIDs: Set<String> = []
+    @Published var keychainCATrusted = false
+}
+
+struct HostCredentialImportSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var state = HostCredentialImportState()
+    var onImported: (Int) -> Void = { _ in }
+    private let mintAccent = Color(red: 0.25, green: 0.84, blue: 0.72)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(mintAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Import Credentials into Host Sidecar")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("Pulls existing keys from your Mac into ~/boo_box/vault/ (Seatbelt-denied) so every sandbox & Linux VM starts logged in with worthless phantom tokens.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+            }
+            .padding(16)
+
+            Divider()
+
+            if state.isScanning {
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Scanning shell environment and local CLI logins (gh, npm, Vercel, Fly, Stripe, Cloudflare)…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 210)
+            } else if state.items.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "key.slash")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                    Text("No existing developer credentials detected")
+                        .font(.system(size: 12.5, weight: .medium))
+                    Text("Checked login shell env, ~/.zshrc, gh CLI, ~/.npmrc, Vercel, Fly, Stripe, and Wrangler. You can add keys manually or via 1Password (op://) in Settings → Secrets & Network.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                .frame(maxWidth: .infinity, minHeight: 210)
+                .padding(16)
+            } else {
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(state.items) { item in
+                            let isSelected = state.selectedIDs.contains(item.id)
+                            HStack(alignment: .top, spacing: 10) {
+                                Toggle("", isOn: Binding(
+                                    get: { isSelected },
+                                    set: { checked in
+                                        if checked { state.selectedIDs.insert(item.id) } else { state.selectedIDs.remove(item.id) }
+                                    }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .labelsHidden()
+                                .padding(.top, 2)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(item.label)
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text(item.envVar)
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                        Text(item.maskedPreview)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                        if item.alreadyInVault {
+                                            Text("in vault")
+                                                .font(.system(size: 9.5, weight: .medium))
+                                                .foregroundStyle(mintAccent)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(mintAccent.opacity(0.14)))
+                                        }
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text("From \(item.sourceDescription)")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.secondary)
+                                        Text("·")
+                                            .foregroundStyle(.tertiary)
+                                        Text("Bound to \(item.allowedHosts.joined(separator: ", "))")
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    if item.usesGoCLIOnMac && !state.keychainCATrusted {
+                                        Text("Works in Linux VMs & git immediately; trust Local CA in Settings for macOS Go CLI")
+                                            .font(.system(size: 9.5))
+                                            .foregroundStyle(.orange)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.primary.opacity(isSelected ? 0.06 : 0.025))
+                            )
+                        }
+                    }
+                    .padding(14)
+                }
+                .frame(minHeight: 200, maxHeight: 340)
+            }
+
+            Divider()
+
+            HStack(spacing: 8) {
+                if !state.items.isEmpty {
+                    Button(state.selectedIDs.count == state.items.count ? "Deselect All" : "Select All") {
+                        if state.selectedIDs.count == state.items.count {
+                            state.selectedIDs.removeAll()
+                        } else {
+                            state.selectedIDs = Set(state.items.map(\.id))
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                Button("Rescan") { runScan() }
+                    .controlSize(.small)
+                    .disabled(state.isScanning)
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Import \(state.selectedIDs.count) into Sidecar") {
+                    let chosen = state.items.filter { state.selectedIDs.contains($0.id) }
+                    let count = HostCredentialImporter.shared.importCredentials(chosen)
+                    onImported(count)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.isScanning || state.selectedIDs.isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(14)
+        }
+        .frame(width: 580)
+        .onAppear { runScan() }
+    }
+
+    private func runScan() {
+        state.isScanning = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = HostCredentialImporter.shared.scanHostCredentials()
+            let kcTrusted = SecretsVaultManager.shared.isLocalCATrustedInKeychain()
+            DispatchQueue.main.async {
+                state.items = found
+                state.keychainCATrusted = kcTrusted
+                // Pre-select all discovered credentials not yet in Vault (or all if re-importing)
+                let fresh = found.filter { !$0.alreadyInVault }.map(\.id)
+                state.selectedIDs = Set(fresh.isEmpty ? found.map(\.id) : fresh)
+                state.isScanning = false
+            }
         }
     }
 }
@@ -1001,8 +1301,8 @@ private struct PrivateVMSettingsTab: View {
                     }
                 }
 
-                SettingsCard(title: "Network Isolation") {
-                    VStack(alignment: .leading, spacing: 8) {
+                SettingsCard(title: "Network Isolation & Host Proxy") {
+                    VStack(alignment: .leading, spacing: 10) {
                         Picker("", selection: $configManager.config.privateVM.networkMode) {
                             ForEach(PrivateVMNetworkMode.allCases) { mode in
                                 Text(mode.label).tag(mode)
@@ -1014,6 +1314,14 @@ private struct PrivateVMSettingsTab: View {
                         Text(configManager.config.privateVM.networkMode.summary)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
+
+                        Divider()
+
+                        SettingsToggleRow(
+                            title: "Route Private VMs through Host Secrets Proxy (vsock:5125)",
+                            subtitle: "Relays guest HTTP/HTTPS (127.0.0.1:18080) over vsock to host boobox-proxy and installs the public proxy CA in Linux /etc/ssl/certs — so even Offline (0-NIC) VMs get allowlisted LLM APIs, git, gh, and npm using phantom tokens with zero direct internet escape.",
+                            isOn: $configManager.config.privateVM.useHostProxy
+                        )
                     }
                 }
 
