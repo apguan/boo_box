@@ -3008,7 +3008,7 @@ private struct CodeEditorBox: View {
 }
 
 /// Simple wrapping horizontal flow layout for package/env chips.
-private struct FlowChipLayout: Layout {
+struct FlowChipLayout: Layout {
     var spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {

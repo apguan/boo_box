@@ -28,6 +28,27 @@ enum OnboardingStep: Int, CaseIterable, Identifiable {
     }
 }
 
+struct ManualOnboardingCredential: Identifiable, Equatable {
+    let id = UUID()
+    let label: String
+    let envVar: String
+    let source: VaultSecretSource
+    let secretValue: String
+    let onePasswordRef: String
+    let allowedHosts: [String]
+    let baseURLVar: String
+    let baseURLPathPrefix: String
+
+    var previewText: String {
+        switch source {
+        case .keychain:
+            return HostCredentialImporter.maskSecret(secretValue)
+        case .onePassword:
+            return onePasswordRef
+        }
+    }
+}
+
 @MainActor
 private final class OnboardingWizardState: ObservableObject {
     @Published var step: OnboardingStep = .welcome
@@ -35,6 +56,16 @@ private final class OnboardingWizardState: ObservableObject {
     @Published var discoveredCredentials: [DiscoveredHostCredential] = []
     @Published var selectedCredentialIDs: Set<String> = []
     @Published var importedCount: Int = 0
+    @Published var manualCredentials: [ManualOnboardingCredential] = []
+    @Published var manualEnvVar = ""
+    @Published var manualSource: VaultSecretSource = .keychain
+    @Published var manualSecretValue = ""
+    @Published var manualOnePasswordRef = ""
+    @Published var manualAllowedHosts = ""
+    @Published var manualBaseURLVar = ""
+    @Published var manualBaseURLPrefix = ""
+    @Published var showManualBaseURL = false
+    @Published var manualError: String?
     @Published var cliInstalled = false
     @Published var cliStatusMessage: String?
     @Published var proxyPort: UInt16?
@@ -92,6 +123,166 @@ private final class OnboardingWizardState: ObservableObject {
             }
         }
     }
+    var canStageManualCredential: Bool {
+        let env = manualEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hosts = parsedManualHosts
+        guard !env.isEmpty, !hosts.isEmpty else { return false }
+        switch manualSource {
+        case .keychain:
+            return !manualSecretValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .onePassword:
+            return manualOnePasswordRef.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("op://")
+        }
+    }
+
+    var totalPendingCredentialCount: Int {
+        let autoCount = isScanningCredentials ? 0 : selectedCredentialIDs.count
+        return autoCount + manualCredentials.count + (canStageManualCredential ? 1 : 0)
+    }
+
+    private var parsedManualHosts: [String] {
+        manualAllowedHosts
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    func applyManualPreset(_ preset: VaultSecretEntry.Preset) {
+        manualEnvVar = preset.envVar
+        manualAllowedHosts = preset.allowedHosts.joined(separator: ", ")
+        manualBaseURLVar = preset.baseURLVar
+        manualBaseURLPrefix = preset.baseURLPathPrefix
+        manualError = nil
+    }
+
+    @discardableResult
+    func stageManualCredential() -> Bool {
+        let env = manualEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hosts = parsedManualHosts
+        guard !env.isEmpty else {
+            manualError = "Enter an environment variable name (e.g. ANTHROPIC_API_KEY)."
+            return false
+        }
+        guard !hosts.isEmpty else {
+            manualError = "Enter at least one allowed upstream host (e.g. api.anthropic.com)."
+            return false
+        }
+        let secretVal = manualSecretValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let opRef = manualOnePasswordRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch manualSource {
+        case .keychain:
+            guard !secretVal.isEmpty else {
+                manualError = "Paste a secret value or switch to 1Password (op://)."
+                return false
+            }
+        case .onePassword:
+            guard opRef.hasPrefix("op://") else {
+                manualError = "1Password reference must start with op://."
+                return false
+            }
+        }
+
+        let matchedLabel = VaultSecretEntry.presets.first {
+            $0.envVar.caseInsensitiveCompare(env) == .orderedSame
+        }?.label ?? env
+
+        let item = ManualOnboardingCredential(
+            label: matchedLabel,
+            envVar: env,
+            source: manualSource,
+            secretValue: secretVal,
+            onePasswordRef: opRef,
+            allowedHosts: hosts,
+            baseURLVar: manualBaseURLVar.trimmingCharacters(in: .whitespacesAndNewlines),
+            baseURLPathPrefix: manualBaseURLPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        manualCredentials.removeAll { $0.envVar.caseInsensitiveCompare(env) == .orderedSame }
+        manualCredentials.append(item)
+
+        // Clear inputs for quick next key entry
+        manualEnvVar = ""
+        manualSecretValue = ""
+        manualOnePasswordRef = ""
+        manualAllowedHosts = ""
+        manualBaseURLVar = ""
+        manualBaseURLPrefix = ""
+        manualError = nil
+        return true
+    }
+
+    func removeManualCredential(_ id: UUID) {
+        manualCredentials.removeAll { $0.id == id }
+    }
+
+    @discardableResult
+    func commitAllSelectedCredentials() -> Int {
+        if canStageManualCredential {
+            _ = stageManualCredential()
+        }
+        var saved = 0
+        let chosenAuto = discoveredCredentials.filter { selectedCredentialIDs.contains($0.id) }
+        if !chosenAuto.isEmpty {
+            saved += HostCredentialImporter.shared.importCredentials(chosenAuto)
+        }
+
+        var importedGitHubToken: String? = nil
+        for item in manualCredentials {
+            let existingIdx = BooBoxConfigManager.shared.config.secretsNetwork.secrets.firstIndex {
+                $0.envVar.caseInsensitiveCompare(item.envVar) == .orderedSame
+            }
+            let entryID: UUID
+            if let idx = existingIdx {
+                entryID = BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].id
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].enabled = true
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].source = item.source
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].onePasswordRef = item.source == .onePassword ? item.onePasswordRef : ""
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].allowedHosts = item.allowedHosts
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].baseURLVar = item.baseURLVar
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets[idx].baseURLPathPrefix = item.baseURLPathPrefix
+            } else {
+                let entry = VaultSecretEntry(
+                    envVar: item.envVar,
+                    source: item.source,
+                    onePasswordRef: item.source == .onePassword ? item.onePasswordRef : "",
+                    allowedHosts: item.allowedHosts,
+                    baseURLVar: item.baseURLVar,
+                    baseURLPathPrefix: item.baseURLPathPrefix,
+                    enabled: true
+                )
+                entryID = entry.id
+                BooBoxConfigManager.shared.config.secretsNetwork.secrets.append(entry)
+            }
+
+            if item.source == .keychain {
+                do {
+                    try SecretsVaultManager.shared.saveKeychainSecret(item.secretValue, for: entryID)
+                    saved += 1
+                    if item.envVar == "GH_TOKEN" || item.envVar == "GITHUB_TOKEN" {
+                        importedGitHubToken = item.secretValue
+                    }
+                } catch {
+                    continue
+                }
+            } else {
+                saved += 1
+            }
+        }
+
+        if !manualCredentials.isEmpty {
+            BooBoxConfigManager.shared.config.secretsNetwork.hasCompletedCredentialOnboarding = true
+            BooBoxConfigManager.shared.config.secretsNetwork.proxyEnabled = true
+            SecretsVaultManager.shared.syncPolicyToProxy()
+            manualCredentials.removeAll()
+        }
+        if let ghTok = importedGitHubToken {
+            DispatchQueue.global(qos: .utility).async {
+                _ = ConnectionsManager.shared.configureHostGitForGitHub(token: ghTok)
+            }
+        }
+        importedCount = saved
+        return saved
+    }
+
 
     func installBooCLI() {
         let fm = FileManager.default
@@ -400,67 +591,68 @@ struct OnboardingWizardView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text("Pull Credentials into the Secure Sidecar")
                     .font(.system(size: 18, weight: .bold))
-                Text("Import your existing API keys & CLI logins once so you never have to log into each sandbox separately. Real values stay in ~/boo_box/vault/ (Seatbelt-denied) — sandboxes only ever see unique worthless phantom tokens (bbx_ph_...).")
+                Text("Auto-import existing keys or paste any additional API keys once so every sandbox & Linux VM starts logged in automatically. Real values stay in ~/boo_box/vault/ (Seatbelt-denied) — sandboxes only ever see unique worthless phantom tokens (bbx_ph_...).")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            // 1. Auto-detected credentials on this Mac
             if state.isScanningCredentials {
-                VStack(spacing: 10) {
+                HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
                     Text("Scanning shell environment and CLI logins (gh, ~/.npmrc, Vercel, Fly, Stripe, Cloudflare)…")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, minHeight: 220)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.03))
                 )
             } else if state.discoveredCredentials.isEmpty {
-                VStack(spacing: 9) {
+                HStack(spacing: 10) {
                     Image(systemName: "key.viewfinder")
-                        .font(.system(size: 26))
+                        .font(.system(size: 15))
                         .foregroundStyle(.secondary)
-                    Text("No existing developer credentials found automatically")
-                        .font(.system(size: 13, weight: .semibold))
-                    Text("Checked login shell env, ~/.zshrc, gh CLI, ~/.npmrc, Vercel, Fly, Stripe, and Wrangler. You can paste API keys or connect 1Password (op://) anytime in Settings → Secrets & Network.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 460)
-                    Button("Rescan Mac") { state.rescanCredentials() }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("No credentials auto-detected in shell env or CLI logins")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Add any API keys below (or paste 1Password op:// references).")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Rescan") { state.rescanCredentials() }
                         .controlSize(.small)
-                        .padding(.top, 4)
                 }
-                .frame(maxWidth: .infinity, minHeight: 220)
-                .padding(16)
+                .padding(12)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.primary.opacity(0.03))
                 )
             } else {
-                HStack {
-                    Text("Found \(state.discoveredCredentials.count) credential(s) on this Mac")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(mintAccent)
-                    Spacer()
-                    Button(state.selectedCredentialIDs.count == state.discoveredCredentials.count ? "Deselect All" : "Select All") {
-                        if state.selectedCredentialIDs.count == state.discoveredCredentials.count {
-                            state.selectedCredentialIDs.removeAll()
-                        } else {
-                            state.selectedCredentialIDs = Set(state.discoveredCredentials.map(\.id))
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack {
+                        Text("Auto-detected on this Mac (\(state.discoveredCredentials.count))")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(mintAccent)
+                        Spacer()
+                        Button(state.selectedCredentialIDs.count == state.discoveredCredentials.count ? "Deselect All" : "Select All") {
+                            if state.selectedCredentialIDs.count == state.discoveredCredentials.count {
+                                state.selectedCredentialIDs.removeAll()
+                            } else {
+                                state.selectedCredentialIDs = Set(state.discoveredCredentials.map(\.id))
+                            }
                         }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
-                    Button("Rescan") { state.rescanCredentials() }
                         .buttonStyle(.borderless)
                         .font(.system(size: 11))
-                }
+                        Button("Rescan") { state.rescanCredentials() }
+                            .buttonStyle(.borderless)
+                            .font(.system(size: 11))
+                    }
 
-                VStack(spacing: 7) {
                     ForEach(state.discoveredCredentials) { item in
                         let checked = state.selectedCredentialIDs.contains(item.id)
                         HStack(alignment: .top, spacing: 10) {
@@ -485,7 +677,7 @@ struct OnboardingWizardView: View {
                                         .font(.system(size: 10, design: .monospaced))
                                         .foregroundStyle(.tertiary)
                                     if item.alreadyInVault {
-                                        Text("already in vault")
+                                        Text("in vault")
                                             .font(.system(size: 9.5, weight: .medium))
                                             .foregroundStyle(mintAccent)
                                             .padding(.horizontal, 5)
@@ -507,7 +699,7 @@ struct OnboardingWizardView: View {
                             }
                             Spacer()
                         }
-                        .padding(10)
+                        .padding(9)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(Color.primary.opacity(checked ? 0.055 : 0.025))
@@ -515,6 +707,151 @@ struct OnboardingWizardView: View {
                     }
                 }
             }
+
+            // 2. Staged manual keys (if added)
+            if !state.manualCredentials.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Queued to add manually (\(state.manualCredentials.count))")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(vmBlue)
+                    ForEach(state.manualCredentials) { item in
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(mintAccent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.label)
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(item.envVar)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                    Text(item.previewText)
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                    Text(item.source == .onePassword ? "1Password" : "manual")
+                                        .font(.system(size: 9.5, weight: .medium))
+                                        .foregroundStyle(vmBlue)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(vmBlue.opacity(0.14)))
+                                }
+                                Text("Allowed only for \(item.allowedHosts.joined(separator: ", "))")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                state.removeManualCredential(item.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11))
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .padding(9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(vmBlue.opacity(0.06))
+                        )
+                    }
+                }
+            }
+
+            // 3. Inline manual key input (for keys not auto-detected)
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Text("Add Keys Manually")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Click a preset or enter any custom env var + host")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+
+                FlowChipLayout(spacing: 5) {
+                    ForEach(VaultSecretEntry.presets) { preset in
+                        let isSelectedPreset = state.manualEnvVar.caseInsensitiveCompare(preset.envVar) == .orderedSame
+                        Button(preset.label) {
+                            state.applyManualPreset(preset)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(isSelectedPreset ? mintAccent : nil)
+                        .controlSize(.mini)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    TextField("ENV_VAR (e.g. ANTHROPIC_API_KEY)", text: $state.manualEnvVar)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                    Picker("", selection: $state.manualSource) {
+                        ForEach(VaultSecretSource.allCases) { src in
+                            Text(src.label).tag(src)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 145)
+                }
+
+                if state.manualSource == .keychain {
+                    SecureField("Paste API key or token (stored only in ~/boo_box/vault/)", text: $state.manualSecretValue)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                } else {
+                    TextField("op://Vault/Item/credential", text: $state.manualOnePasswordRef)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Allowed hosts (e.g. api.anthropic.com)", text: $state.manualAllowedHosts)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+
+                    Button {
+                        state.showManualBaseURL.toggle()
+                    } label: {
+                        Image(systemName: state.showManualBaseURL ? "chevron.up" : "slider.horizontal.3")
+                            .font(.system(size: 10.5))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Optional Base-URL override var & path prefix")
+
+                    Button("Add Key") {
+                        _ = state.stageManualCredential()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!state.canStageManualCredential)
+                }
+
+                if state.showManualBaseURL {
+                    HStack(spacing: 8) {
+                        TextField("Optional BASE_URL env var (e.g. OPENAI_BASE_URL)", text: $state.manualBaseURLVar)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                        TextField("Path prefix (e.g. /v1)", text: $state.manualBaseURLPrefix)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(width: 145)
+                    }
+                }
+
+                if let err = state.manualError {
+                    Text(err)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.red)
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.035))
+            )
         }
     }
 
@@ -782,13 +1119,13 @@ struct OnboardingWizardView: View {
                 .keyboardShortcut(.defaultAction)
 
             case .credentials:
-                if !state.isScanningCredentials && !state.selectedCredentialIDs.isEmpty {
+                let total = state.totalPendingCredentialCount
+                if total > 0 {
                     Button("Skip") {
                         state.step = .proxyCA
                     }
-                    Button("Import \(state.selectedCredentialIDs.count) & Continue") {
-                        let chosen = state.discoveredCredentials.filter { state.selectedCredentialIDs.contains($0.id) }
-                        state.importedCount = HostCredentialImporter.shared.importCredentials(chosen)
+                    Button("Import \(total) & Continue") {
+                        _ = state.commitAllSelectedCredentials()
                         state.step = .proxyCA
                     }
                     .buttonStyle(.borderedProminent)
