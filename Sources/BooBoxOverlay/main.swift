@@ -3,34 +3,14 @@ import Darwin
 import Foundation
 import Security
 
-// ============================================================================
-// boobox-overlay — O(1) Copy-on-Write Userspace Overlay Filesystem for macOS
-// ============================================================================
-// Speaks RFC 1057 SunRPC + MOUNTv3 + RFC 1813 NFSv3 over 127.0.0.1 TCP so macOS
-// mounts any directory (even 10M+ files or an entire partition) via unprivileged
-// `/sbin/mount_nfs` in ~20 ms — zero sudo, zero kexts, zero FUSE-T, zero certs.
-//
-// Security invariants:
-//   1. Lower layer is NEVER opened for writing (O_RDONLY | O_NOFOLLOW only).
-//   2. Every path component validated (no "..", "/", or NUL); strict prefix check.
-//   3. One-shot 128-bit cryptographic export path invalidated immediately after MNT.
-//   4. 128-bit cryptographic random filehandles (SecRandomCopyBytes) — unguessable.
-//   5. Seatbelt denies sandbox TCP access to the daemon's localhost port so only
-//      the macOS kernel NFS client ever talks to boobox-overlay.
-//   6. When excludeEnv=true, host .env / .env.* (except template allowlist) are
-//      hidden from lower LOOKUP & READDIR while allowing sandbox-local .env in upper.
-
-// MARK: - Constants & Wire Enums
-
 private let PROG_NFS: UInt32 = 100003
 private let VERS_NFS3: UInt32 = 3
 private let PROG_MOUNT: UInt32 = 100005
 private let VERS_MOUNT3: UInt32 = 3
 
-private let MAX_RPC_FRAGMENT: Int = 2 * 1024 * 1024 // 2 MiB hard cap
-private let MAX_IO_BYTES: UInt32 = 1048576          // 1 MiB rsize/wsize
+private let MAX_RPC_FRAGMENT: Int = 2 * 1024 * 1024
+private let MAX_IO_BYTES: UInt32 = 1048576
 
-// NFS3 status codes (RFC 1813 §2.6)
 private let NFS3_OK: UInt32 = 0
 private let NFS3ERR_PERM: UInt32 = 1
 private let NFS3ERR_NOENT: UInt32 = 2
@@ -48,7 +28,6 @@ private let NFS3ERR_NOTEMPTY: UInt32 = 66
 private let NFS3ERR_STALE: UInt32 = 70
 private let NFS3ERR_NOTSUPP: UInt32 = 10004
 
-// NFS3 file types
 private let NF3REG: UInt32 = 1
 private let NF3DIR: UInt32 = 2
 private let NF3BLK: UInt32 = 3
@@ -102,8 +81,6 @@ private func randomBytes(_ count: Int) -> Data {
 private func randomHex(_ byteCount: Int) -> String {
     randomBytes(byteCount).map { String(format: "%02x", $0) }.joined()
 }
-
-// MARK: - Bounds-Checked XDR Reader & Writer
 
 private struct XDRReader {
     let data: Data
@@ -200,8 +177,8 @@ private struct XDRWriter {
         writeUInt32(attr.gid)
         writeUInt64(attr.size)
         writeUInt64(attr.used)
-        writeUInt32(0) // rdev.specdata1
-        writeUInt32(0) // rdev.specdata2
+        writeUInt32(0)
+        writeUInt32(0)
         writeUInt64(attr.fsid)
         writeUInt64(attr.fileid)
         writeUInt32(attr.atimeSec)
@@ -288,15 +265,11 @@ private struct NFSAttr {
     }
 }
 
-// MARK: - Persisted Whiteouts & Opaque Directories
-
 private struct WhiteoutState: Codable {
     var version: Int = 1
     var whiteouts: [String] = []
     var opaqueDirs: [String] = []
 }
-
-// MARK: - Per-Session Copy-on-Write Overlay Export
 
 private final class OverlayExport {
     let sessionID: String
@@ -309,26 +282,19 @@ private final class OverlayExport {
     let excludeEnv: Bool
 
     let lock = NSLock()
-    /// One-shot 128-bit export path token; cleared immediately after successful MOUNTv3 MNT.
     var pendingMountToken: String?
 
-    /// Relative paths hidden from lower (deleted or renamed away).
     private var whiteouts: Set<String> = []
-    /// Relative directory paths whose lower contents are completely masked (e.g. rm -rf dir && mkdir dir).
     private var opaqueDirs: Set<String> = []
-    /// Ancestor directory paths that actually have entries inside `upperRoot` (empty on fresh sessions -> skips 100% of redundant `lstatUpper` calls!).
     private var upperTouchedDirs: Set<String> = []
 
-    /// Fast in-memory cryptographic handle generator (1 CSPRNG seed at mount -> 0 syscalls per file!).
     private let handleKey: SymmetricKey
     private var nextHandleSeq: UInt64 = 1
 
-    /// Bi-directional 16-byte cryptographic filehandle <-> relative path table ("" = root).
     private var handleToPath: [Data: String] = [:]
     private var pathToHandle: [String: Data] = [:]
     let rootHandle: Data
 
-    /// O(1) paginated READDIR / READDIRPLUS cache invalidated on mutation or lower mtime change.
     private struct CachedDirListing {
         let version: UInt64
         let lowerMtimeSec: Int
@@ -373,7 +339,6 @@ private final class OverlayExport {
         scanExistingUpperLocked()
     }
 
-    /// Indexes any pre-existing files/dirs in `upperRoot` when resuming a persisted session (<1 ms).
     private func scanExistingUpperLocked() {
         guard let en = FileManager.default.enumerator(atPath: upperRoot) else { return }
         while let rel = en.nextObject() as? String {
@@ -395,8 +360,6 @@ private final class OverlayExport {
     func bumpDirCacheLocked() {
         dirCacheVersion &+= 1
     }
-
-    // MARK: Whiteouts & Opaque Persistence
 
     private func loadWhiteoutsLocked() {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: whiteoutFile)),
@@ -420,8 +383,6 @@ private final class OverlayExport {
             try? data.write(to: url, options: .atomic)
         }
     }
-
-    // MARK: Handle & Path Helpers (must hold lock)
 
     func handleForPathLocked(_ rel: String) -> Data {
         if let existing = pathToHandle[rel] {
@@ -472,7 +433,6 @@ private final class OverlayExport {
         candidate == root || candidate.hasPrefix(root + "/")
     }
 
-    /// True if `rel` or any of its ancestor directories is whiteout-deleted OR masked by an opaque ancestor.
     func isMaskedInLowerLocked(_ rel: String) -> Bool {
         if rel.isEmpty { return false }
         if !whiteouts.isEmpty || !opaqueDirs.isEmpty {
@@ -538,16 +498,12 @@ private final class OverlayExport {
         }
     }
 
-    // MARK: Copy-on-Write Materialization (strictly lower RO -> upper RW)
-
-    /// Ensures every ancestor directory of `rel` exists in `upperRoot`.
     func ensureUpperParentsLocked(for rel: String) throws {
         let parent = parentRel(rel)
         guard !parent.isEmpty else { return }
         try ensureUpperDirLocked(parent)
     }
 
-    /// Ensures directory `rel` exists in `upperRoot` (preserving permissions from lower if present).
     func ensureUpperDirLocked(_ rel: String) throws {
         guard !rel.isEmpty else { return }
         if let st = lstatUpperLocked(rel) {
@@ -568,7 +524,6 @@ private final class OverlayExport {
         markUpperMutatedLocked(rel)
     }
 
-    /// Copies a file, symlink, or directory from `lower` into `upper` without ever opening `lower` for write.
     func copyUpLocked(_ rel: String) throws -> String {
         if let _ = lstatUpperLocked(rel) {
             return fullUpper(rel)
@@ -594,12 +549,9 @@ private final class OverlayExport {
             }
             return upPath
         } else if ftype == S_IFREG {
-            // Fast path: APFS clonefile(2) with CLONE_NOFOLLOW (0 extra SSD blocks, ~0.05 ms!)
             if clonefile(lowPath, upPath, UInt32(CLONE_NOFOLLOW)) == 0 {
-                // Ensure owner-writable if the file was read-only and is being modified? Preserve exact mode; caller handles SETATTR/WRITE.
                 return upPath
             }
-            // Fallback: O_RDONLY | O_NOFOLLOW stream copy (handles cross-volume mounts cleanly)
             let rfd = Darwin.open(lowPath, O_RDONLY | O_NOFOLLOW)
             guard rfd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             defer { Darwin.close(rfd) }
@@ -641,7 +593,6 @@ private final class OverlayExport {
         }
     }
 
-    /// Recursively materializes an entire merged directory subtree into `dstRel` inside `upper` (used for directory RENAME).
     func materializeMergedTreeLocked(from srcRel: String, to dstRel: String) throws {
         guard let layer = resolveLocked(srcRel) else { throw POSIXError(.ENOENT) }
         let st: stat
@@ -651,7 +602,6 @@ private final class OverlayExport {
         }
         let ftype = st.st_mode & S_IFMT
         if ftype != S_IFDIR {
-            // Single file/symlink copy to dstRel in upper
             try ensureUpperParentsLocked(for: dstRel)
             let srcPath: String
             switch layer {
@@ -669,7 +619,6 @@ private final class OverlayExport {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
             } else if clonefile(srcPath, dstPath, UInt32(CLONE_NOFOLLOW)) != 0 {
-                // Fallback copy
                 let rfd = Darwin.open(srcPath, O_RDONLY | O_NOFOLLOW)
                 guard rfd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 defer { Darwin.close(rfd) }
@@ -686,7 +635,6 @@ private final class OverlayExport {
             return
         }
 
-        // Directory: create dstRel in upper and recursively copy all visible merged children
         try ensureUpperParentsLocked(for: dstRel)
         let dstPath = fullUpper(dstRel)
         if mkdir(dstPath, (st.st_mode & 0o7777) | 0o700) != 0 && errno != EEXIST {
@@ -698,9 +646,7 @@ private final class OverlayExport {
         }
     }
 
-    /// Returns sorted visible entry names in merged directory `relDir`.
     func mergedDirEntriesLocked(relDir: String) -> [String] {
-        // Check O(1) directory listing cache first (critical for paginated READDIRPLUS on large dirs!)
         let lowDir = fullLower(relDir)
         var lowSt = stat()
         let hasLow = isContained(lowDir, inside: lowerRoot) && (lstat(lowDir, &lowSt) == 0)
@@ -715,7 +661,6 @@ private final class OverlayExport {
 
         var names = Set<String>()
 
-        // 1. Upper entries (skip opendir completely when upper has never touched this dir!)
         if upperTouchedDirs.contains(relDir) {
             let upDir = fullUpper(relDir)
             if isContained(upDir, inside: upperRoot), let dp = opendir(upDir) {
@@ -732,7 +677,6 @@ private final class OverlayExport {
             }
         }
 
-        // 2. Lower entries (unless directory is opaque or whiteout-masked)
         let lowerBlocked = !relDir.isEmpty && (opaqueDirs.contains(relDir) || isMaskedInLowerLocked(relDir))
         if !lowerBlocked && hasLow, let dp = opendir(lowDir) {
             defer { closedir(dp) }
@@ -765,7 +709,6 @@ private final class OverlayExport {
         guard !rel.isEmpty else { return }
         whiteouts.insert(rel)
         opaqueDirs.remove(rel)
-        // Drop any nested opaque/whiteout records under rel to keep state compact
         let prefix = rel + "/"
         whiteouts = whiteouts.filter { !$0.hasPrefix(prefix) }
         opaqueDirs = opaqueDirs.filter { !$0.hasPrefix(prefix) }
@@ -799,7 +742,6 @@ private final class OverlayExport {
                 updates.append((h, "\(newRel)/\(suffix)"))
             }
         }
-        // Evict any handles previously pointing to overwritten dst
         let newPrefix = newRel + "/"
         var toEvict: [Data] = []
         for (h, p) in handleToPath where p == newRel || p.hasPrefix(newPrefix) {
@@ -848,19 +790,7 @@ private final class OverlayExport {
         }
     }
 
-    func statsSummary() -> (upperFiles: Int, whiteouts: Int) {
-        lock.lock()
-        let wh = whiteouts.count + opaqueDirs.count
-        lock.unlock()
-        var cnt = 0
-        if let en = FileManager.default.enumerator(atPath: upperRoot) {
-            while en.nextObject() != nil { cnt += 1 }
-        }
-        return (cnt, wh)
-    }
 }
-
-// MARK: - Overlay Server & RPC Dispatcher
 
 private final class OverlayDaemon: @unchecked Sendable {
     let port: UInt16
@@ -929,8 +859,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         }
     }
 
-    // MARK: Export Registry (Mount / Unmount)
-
     func mountSession(
         sessionID: String,
         lowerDir: String,
@@ -944,7 +872,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         try fm.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
         let canonicalMnt = URL(fileURLWithPath: mountPoint).resolvingSymlinksInPath().path
 
-        // Check if already registered and mounted
         registryLock.lock()
         if let existing = exportsBySession[sessionID], isPathNFSMounted(existing.mountPoint) {
             registryLock.unlock()
@@ -952,7 +879,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         }
         registryLock.unlock()
 
-        // If a stale mount is sitting on mountPoint from a prior daemon, unmount it cleanly first
         if isPathNFSMounted(canonicalMnt) {
             _ = runProcess("/sbin/umount", ["-f", canonicalMnt])
         }
@@ -983,7 +909,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         let opts = "vers=3,tcp,nolocks,noacl,rsize=\(MAX_IO_BYTES),wsize=\(MAX_IO_BYTES),acregmin=5,acregmax=30,acdirmin=5,acdirmax=30,port=\(port),mountport=\(port)"
         let (rc, stderr) = runProcess("/sbin/mount_nfs", ["-o", opts, "127.0.0.1:\(token)", canonicalMnt])
 
-        // Always invalidate one-shot mount token immediately after mount_nfs finishes
         exp.lock.lock()
         exp.pendingMountToken = nil
         exp.lock.unlock()
@@ -1008,7 +933,6 @@ private final class OverlayDaemon: @unchecked Sendable {
 
         guard let exp else { return }
         let mnt = exp.mountPoint
-        // Unmount BEFORE removing export so the kernel flushes cleanly with zero ESTALE!
         var unmounted = false
         for attempt in 0..<4 {
             let (rc, _) = runProcess("/sbin/umount", [mnt])
@@ -1037,6 +961,15 @@ private final class OverlayDaemon: @unchecked Sendable {
         registryLock.unlock()
     }
 
+    func unmountAll() {
+        registryLock.lock()
+        let ids = Array(exportsBySession.keys)
+        registryLock.unlock()
+        for sid in ids {
+            unmountSession(sessionID: sid)
+        }
+    }
+
     func listMountedSessions() -> [[String: Any]] {
         registryLock.lock()
         let all = Array(exportsBySession.values)
@@ -1051,7 +984,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         }
     }
 
-    /// O(1) direct export lookup via 2-byte slot prefix + 128-bit handle table verification.
     private func resolveExportAndPath(handle: Data) -> (OverlayExport, String)? {
         guard handle.count == 16 else { return nil }
         let slot = (UInt16(handle[0]) << 8) | UInt16(handle[1])
@@ -1080,8 +1012,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         }
         return nil
     }
-
-    // MARK: SunRPC TCP Framing (RFC 5531 Record Marking)
 
     private func readExact(fd: Int32, count: Int) -> Data? {
         var out = Data(count: count)
@@ -1155,24 +1085,24 @@ private final class OverlayDaemon: @unchecked Sendable {
     private func makeAcceptedReplyHeader(xid: UInt32, acceptStat: UInt32 = 0) -> XDRWriter {
         var w = XDRWriter(capacity: 256)
         w.writeUInt32(xid)
-        w.writeUInt32(1)          // REPLY
-        w.writeUInt32(0)          // MSG_ACCEPTED
-        w.writeUInt32(0)          // AUTH_NULL
-        w.writeUInt32(0)          // verifier len 0
-        w.writeUInt32(acceptStat) // SUCCESS = 0
+        w.writeUInt32(1)
+        w.writeUInt32(0)
+        w.writeUInt32(0)
+        w.writeUInt32(0)
+        w.writeUInt32(acceptStat)
         return w
     }
 
     private func dispatchRPC(_ msg: Data) -> Data? {
         var r = XDRReader(data: msg)
         guard let xid = r.readUInt32(),
-              let mtype = r.readUInt32(), mtype == 0, // CALL
+              let mtype = r.readUInt32(), mtype == 0,
               let rpcver = r.readUInt32(), rpcver == 2,
               let prog = r.readUInt32(),
               let vers = r.readUInt32(),
               let proc = r.readUInt32(),
-              r.skipAuth(), // cred
-              r.skipAuth()  // verf
+              r.skipAuth(),
+              r.skipAuth()
         else {
             return nil
         }
@@ -1183,18 +1113,16 @@ private final class OverlayDaemon: @unchecked Sendable {
         if prog == PROG_NFS && vers == VERS_NFS3 {
             return handleNFS3(xid: xid, proc: proc, r: &r)
         }
-        let w = makeAcceptedReplyHeader(xid: xid, acceptStat: 1) // PROG_UNAVAIL
+        let w = makeAcceptedReplyHeader(xid: xid, acceptStat: 1)
         return w.data
     }
-
-    // MARK: MOUNTv3 Procedures
 
     private func handleMount3(xid: UInt32, proc: UInt32, r: inout XDRReader) -> Data {
         var w = makeAcceptedReplyHeader(xid: xid)
         switch proc {
-        case 0: // NULL
+        case 0:
             return w.data
-        case 1: // MNT
+        case 1:
             guard let dirpath = r.readString() else {
                 w.writeUInt32(NFS3ERR_INVAL)
                 return w.data
@@ -1205,25 +1133,23 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             w.writeUInt32(NFS3_OK)
             w.writeOpaque(exp.rootHandle)
-            w.writeUInt32(1) // 1 auth flavor
-            w.writeUInt32(0) // AUTH_NULL
+            w.writeUInt32(1)
+            w.writeUInt32(0)
             return w.data
-        case 3, 4: // UMNT / UMNTALL
+        case 3, 4:
             return w.data
         default:
-            return makeAcceptedReplyHeader(xid: xid, acceptStat: 3).data // PROC_UNAVAIL
+            return makeAcceptedReplyHeader(xid: xid, acceptStat: 3).data
         }
     }
-
-    // MARK: NFSv3 Procedures (RFC 1813)
 
     private func handleNFS3(xid: UInt32, proc: UInt32, r: inout XDRReader) -> Data {
         var w = makeAcceptedReplyHeader(xid: xid)
         switch proc {
-        case 0: // NULL
+        case 0:
             return w.data
 
-        case 1: // GETATTR
+        case 1:
             guard let fh = r.readOpaque(maxLength: 64),
                   let (exp, rel) = resolveExportAndPath(handle: fh) else {
                 w.writeUInt32(NFS3ERR_STALE)
@@ -1240,7 +1166,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeFattr3(attr)
             return w.data
 
-        case 2: // SETATTR
+        case 2:
             guard let fh = r.readOpaque(maxLength: 64),
                   let sattr = readSattr3(&r),
                   let hasGuard = r.readUInt32() else {
@@ -1248,7 +1174,7 @@ private final class OverlayDaemon: @unchecked Sendable {
                 return w.data
             }
             if hasGuard != 0 {
-                _ = r.readUInt32(); _ = r.readUInt32() // guard ctime
+                _ = r.readUInt32(); _ = r.readUInt32()
             }
             guard let (exp, rel) = resolveExportAndPath(handle: fh) else {
                 w.writeUInt32(NFS3ERR_STALE)
@@ -1273,7 +1199,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             return w.data
 
-        case 3: // LOOKUP
+        case 3:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString() else {
                 w.writeUInt32(NFS3ERR_INVAL)
@@ -1314,7 +1240,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writePostOpAttr(dirAttr)
             return w.data
 
-        case 4: // ACCESS
+        case 4:
             guard let fh = r.readOpaque(maxLength: 64),
                   let requested = r.readUInt32() else {
                 w.writeUInt32(NFS3ERR_INVAL)
@@ -1335,16 +1261,16 @@ private final class OverlayDaemon: @unchecked Sendable {
                 return w.data
             }
             var granted: UInt32 = 0
-            if (attr.mode & 0o444) != 0 { granted |= 0x01 | 0x02 } // READ | LOOKUP
-            if (attr.mode & 0o222) != 0 { granted |= 0x04 | 0x08 | 0x10 } // MODIFY | EXTEND | DELETE
-            if (attr.mode & 0o111) != 0 { granted |= 0x20 } // EXECUTE
+            if (attr.mode & 0o444) != 0 { granted |= 0x01 | 0x02 }
+            if (attr.mode & 0o222) != 0 { granted |= 0x04 | 0x08 | 0x10 }
+            if (attr.mode & 0o111) != 0 { granted |= 0x20 }
             if attr.type == NF3DIR { granted |= 0x3f }
             w.writeUInt32(NFS3_OK)
             w.writePostOpAttr(attr)
             w.writeUInt32(requested & granted)
             return w.data
 
-        case 5: // READLINK
+        case 5:
             guard let fh = r.readOpaque(maxLength: 64),
                   let (exp, rel) = resolveExportAndPath(handle: fh) else {
                 w.writeUInt32(NFS3ERR_STALE)
@@ -1378,7 +1304,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeString(target)
             return w.data
 
-        case 6: // READ
+        case 6:
             guard let fh = r.readOpaque(maxLength: 64),
                   let offset = r.readUInt64(),
                   let reqCount = r.readUInt32() else {
@@ -1432,10 +1358,10 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeOpaque(buf)
             return w.data
 
-        case 7: // WRITE
+        case 7:
             guard let fh = r.readOpaque(maxLength: 64),
                   let offset = r.readUInt64(),
-                  let _ = r.readUInt32(), // count
+                  let _ = r.readUInt32(),
                   let stable = r.readUInt32(),
                   let payload = r.readOpaque(maxLength: Int(MAX_IO_BYTES)) else {
                 w.writeUInt32(NFS3ERR_INVAL)
@@ -1470,8 +1396,6 @@ private final class OverlayDaemon: @unchecked Sendable {
             var savedReadOnlyMode: mode_t? = nil
             var fd = Darwin.open(upPath, O_WRONLY | O_NOFOLLOW)
             if fd < 0 && errno == EACCES {
-                // POSIX allows writing to a newly created 0444 file (e.g. Git loose objects) via an open fd,
-                // whereas stateless NFSv3 WRITE re-opens the path -> temporarily grant owner-write and restore!
                 var st = stat()
                 if lstat(upPath, &st) == 0 {
                     let origMode = st.st_mode & 0o7777
@@ -1517,11 +1441,11 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeUInt32(NFS3_OK)
             w.writeWccData(pre: pre, post: post)
             w.writeUInt32(UInt32(written))
-            w.writeUInt32(stable == 0 ? 0 : 2) // UNSTABLE or FILE_SYNC
+            w.writeUInt32(stable == 0 ? 0 : 2)
             w.writeFixedBytes(writeVerifier)
             return w.data
 
-        case 8: // CREATE
+        case 8:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString(),
                   let modeEnum = r.readUInt32() else {
@@ -1530,9 +1454,9 @@ private final class OverlayDaemon: @unchecked Sendable {
                 return w.data
             }
             var sattr: Sattr3? = nil
-            if modeEnum == 0 || modeEnum == 1 { // UNCHECKED / GUARDED
+            if modeEnum == 0 || modeEnum == 1 {
                 sattr = readSattr3(&r)
-            } else { // EXCLUSIVE: 8-byte createverf
+            } else {
                 _ = r.readFixedOpaque(8)
             }
             guard let (exp, dirRel) = resolveExportAndPath(handle: dirFH) else {
@@ -1584,7 +1508,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             return w.data
 
-        case 9: // MKDIR
+        case 9:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString(),
                   let sattr = readSattr3(&r) else {
@@ -1613,7 +1537,6 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             do {
                 try exp.ensureUpperDirLocked(dirRel)
-                // If lower had a directory here that was previously deleted, mark opaque so old lower files don't reappear!
                 exp.clearWhiteoutLocked(childRel, markOpaqueIfLowerDirExists: true)
                 let upPath = exp.fullUpper(childRel)
                 let dmode = mode_t(sattr.mode ?? 0o755)
@@ -1638,7 +1561,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             return w.data
 
-        case 10: // SYMLINK
+        case 10:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString(),
                   let _ = readSattr3(&r),
@@ -1691,7 +1614,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             return w.data
 
-        case 12: // REMOVE
+        case 12:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString() else {
                 w.writeUInt32(NFS3ERR_INVAL)
@@ -1743,7 +1666,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeWccData(pre: preDir, post: exp.attrLocked(for: dirRel))
             return w.data
 
-        case 13: // RMDIR
+        case 13:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString() else {
                 w.writeUInt32(NFS3ERR_INVAL)
@@ -1796,7 +1719,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeWccData(pre: preDir, post: exp.attrLocked(for: dirRel))
             return w.data
 
-        case 14: // RENAME
+        case 14:
             guard let fromDirFH = r.readOpaque(maxLength: 64),
                   let fromName = r.readString(),
                   let toDirFH = r.readOpaque(maxLength: 64),
@@ -1847,7 +1770,6 @@ private final class OverlayDaemon: @unchecked Sendable {
 
             do {
                 try exp.ensureUpperDirLocked(toDirRel)
-                // If dst exists and is a non-empty dir, fail ENOTEMPTY
                 if let dstLayer = exp.resolveLocked(dstRel) {
                     let dstSt: stat
                     switch dstLayer {
@@ -1870,13 +1792,11 @@ private final class OverlayDaemon: @unchecked Sendable {
 
                 if srcIsDir {
                     if !srcInLower && srcUpperExists {
-                        // Pure upper dir -> fast atomic rename(2)!
                         exp.clearWhiteoutLocked(dstRel, markOpaqueIfLowerDirExists: dstInLower)
                         if rename(exp.fullUpper(srcRel), exp.fullUpper(dstRel)) != 0 {
                             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                         }
                     } else {
-                        // Merged/lower dir -> materialize merged tree into upper/dstRel, mark dst opaque, whiteout src
                         exp.clearWhiteoutLocked(dstRel, markOpaqueIfLowerDirExists: true)
                         try exp.materializeMergedTreeLocked(from: srcRel, to: dstRel)
                         if srcUpperExists {
@@ -1913,7 +1833,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             return w.data
 
-        case 15: // LINK (hardlink — used by git lockfiles / object commits!)
+        case 15:
             guard let targetFH = r.readOpaque(maxLength: 64),
                   let dirFH = r.readOpaque(maxLength: 64),
                   let name = r.readString() else {
@@ -1968,10 +1888,10 @@ private final class OverlayDaemon: @unchecked Sendable {
             }
             return w.data
 
-        case 16: // READDIR
+        case 16:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let cookie = r.readUInt64(),
-                  let _ = r.readFixedOpaque(8), // cookieverf
+                  let _ = r.readFixedOpaque(8),
                   let maxCount = r.readUInt32() else {
                 w.writeUInt32(NFS3ERR_INVAL)
                 w.writePostOpAttr(nil)
@@ -1995,7 +1915,7 @@ private final class OverlayDaemon: @unchecked Sendable {
 
             w.writeUInt32(NFS3_OK)
             w.writePostOpAttr(dirAttr)
-            w.writeFixedBytes(Data(repeating: 0, count: 8)) // cookieverf
+            w.writeFixedBytes(Data(repeating: 0, count: 8))
 
             var writtenBytes = 0
             var idx = startIdx
@@ -2008,22 +1928,22 @@ private final class OverlayDaemon: @unchecked Sendable {
                 let fh = exp.handleForPathLocked(childRel)
                 let est = 24 + ((name.utf8.count + 3) & ~3)
                 if writtenBytes > 0 && writtenBytes + est > budget { break }
-                w.writeBool(true) // value follows
+                w.writeBool(true)
                 w.writeUInt64(exp.fileID(for: fh))
                 w.writeString(name)
-                w.writeUInt64(UInt64(idx + 1)) // next cookie
+                w.writeUInt64(UInt64(idx + 1))
                 writtenBytes += est
                 idx += 1
             }
-            w.writeBool(false) // end of list
-            w.writeBool(idx >= entries.count) // eof
+            w.writeBool(false)
+            w.writeBool(idx >= entries.count)
             return w.data
 
-        case 17: // READDIRPLUS
+        case 17:
             guard let dirFH = r.readOpaque(maxLength: 64),
                   let cookie = r.readUInt64(),
-                  let _ = r.readFixedOpaque(8), // cookieverf
-                  let _ = r.readUInt32(),       // dircount
+                  let _ = r.readFixedOpaque(8),
+                  let _ = r.readUInt32(),
                   let maxCount = r.readUInt32() else {
                 w.writeUInt32(NFS3ERR_INVAL)
                 w.writePostOpAttr(nil)
@@ -2066,7 +1986,7 @@ private final class OverlayDaemon: @unchecked Sendable {
                 w.writeString(name)
                 w.writeUInt64(UInt64(idx + 1))
                 w.writePostOpAttr(attr)
-                w.writeBool(true) // handle follows
+                w.writeBool(true)
                 w.writeOpaque(fh)
                 writtenBytes += est
                 idx += 1
@@ -2075,7 +1995,7 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeBool(idx >= entries.count)
             return w.data
 
-        case 18: // FSSTAT
+        case 18:
             guard let fh = r.readOpaque(maxLength: 64),
                   let (exp, rel) = resolveExportAndPath(handle: fh) else {
                 w.writeUInt32(NFS3ERR_STALE)
@@ -2103,13 +2023,13 @@ private final class OverlayDaemon: @unchecked Sendable {
             w.writeUInt64(tbytes)
             w.writeUInt64(fbytes)
             w.writeUInt64(abytes)
-            w.writeUInt64(1 << 24) // tfiles
-            w.writeUInt64(1 << 23) // ffiles
-            w.writeUInt64(1 << 23) // afiles
-            w.writeUInt32(0)       // invarsec
+            w.writeUInt64(1 << 24)
+            w.writeUInt64(1 << 23)
+            w.writeUInt64(1 << 23)
+            w.writeUInt32(0)
             return w.data
 
-        case 19: // FSINFO
+        case 19:
             guard let fh = r.readOpaque(maxLength: 64),
                   let (exp, rel) = resolveExportAndPath(handle: fh) else {
                 w.writeUInt32(NFS3ERR_STALE)
@@ -2121,20 +2041,20 @@ private final class OverlayDaemon: @unchecked Sendable {
             exp.lock.unlock()
             w.writeUInt32(NFS3_OK)
             w.writePostOpAttr(attr)
-            w.writeUInt32(MAX_IO_BYTES) // rtmax
-            w.writeUInt32(65536)        // rtpref
-            w.writeUInt32(4096)         // rtmult
-            w.writeUInt32(MAX_IO_BYTES) // wtmax
-            w.writeUInt32(65536)        // wtpref
-            w.writeUInt32(4096)         // wtmult
-            w.writeUInt32(65536)        // dtpref
-            w.writeUInt64(1 << 50)      // maxfilesize
-            w.writeUInt32(0)            // time_delta.sec
-            w.writeUInt32(1)            // time_delta.nsec
-            w.writeUInt32(0x1b)         // FSF3_LINK|SYMLINK|HOMOGENEOUS|CANSETTIME
+            w.writeUInt32(MAX_IO_BYTES)
+            w.writeUInt32(65536)
+            w.writeUInt32(4096)
+            w.writeUInt32(MAX_IO_BYTES)
+            w.writeUInt32(65536)
+            w.writeUInt32(4096)
+            w.writeUInt32(65536)
+            w.writeUInt64(1 << 50)
+            w.writeUInt32(0)
+            w.writeUInt32(1)
+            w.writeUInt32(0x1b)
             return w.data
 
-        case 20: // PATHCONF
+        case 20:
             guard let fh = r.readOpaque(maxLength: 64),
                   let (exp, rel) = resolveExportAndPath(handle: fh) else {
                 w.writeUInt32(NFS3ERR_STALE)
@@ -2146,15 +2066,15 @@ private final class OverlayDaemon: @unchecked Sendable {
             exp.lock.unlock()
             w.writeUInt32(NFS3_OK)
             w.writePostOpAttr(attr)
-            w.writeUInt32(32767) // linkmax
-            w.writeUInt32(255)   // name_max
-            w.writeBool(true)    // no_trunc
-            w.writeBool(true)    // chown_restricted
-            w.writeBool(false)   // case_insensitive
-            w.writeBool(true)    // case_preserving
+            w.writeUInt32(32767)
+            w.writeUInt32(255)
+            w.writeBool(true)
+            w.writeBool(true)
+            w.writeBool(false)
+            w.writeBool(true)
             return w.data
 
-        case 21: // COMMIT
+        case 21:
             guard let fh = r.readOpaque(maxLength: 64),
                   let _ = r.readUInt64(),
                   let _ = r.readUInt32() else {
@@ -2191,8 +2111,6 @@ private final class OverlayDaemon: @unchecked Sendable {
         }
     }
 
-    // MARK: SATTR3 Parsing & Application
-
     private struct Sattr3 {
         var mode: UInt32?
         var size: UInt64?
@@ -2215,11 +2133,11 @@ private final class OverlayDaemon: @unchecked Sendable {
         if setSize != 0 { out.size = r.readUInt64() }
 
         guard let atimeHow = r.readUInt32() else { return nil }
-        if atimeHow == 1 { // SET_TO_SERVER_TIME
+        if atimeHow == 1 {
             var tv = timeval()
             gettimeofday(&tv, nil)
             out.atime = timespec(tv_sec: tv.tv_sec, tv_nsec: Int(tv.tv_usec) * 1000)
-        } else if atimeHow == 2 { // SET_TO_CLIENT_TIME
+        } else if atimeHow == 2 {
             if let sec = r.readUInt32(), let nsec = r.readUInt32() {
                 out.atime = timespec(tv_sec: Int(sec), tv_nsec: Int(nsec))
             }
@@ -2261,8 +2179,6 @@ private final class OverlayDaemon: @unchecked Sendable {
     }
 }
 
-// MARK: - Helpers (Process & Mount Detection)
-
 private func runProcess(_ executable: String, _ arguments: [String]) -> (Int32, String) {
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: executable)
@@ -2293,8 +2209,6 @@ private func isPathNFSMounted(_ path: String) -> Bool {
     }
     return fsType == "nfs" && mntOn == resolved
 }
-
-// MARK: - Control Unix Domain Socket Server (`~/boo_box/run/overlay.sock`)
 
 private func writeJSONLine(fd: Int32, obj: [String: Any]) {
     guard var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
@@ -2383,8 +2297,6 @@ private func handleControlClient(fd: Int32, daemon: OverlayDaemon) {
     }
 }
 
-// MARK: - Main Entrypoint
-
 signal(SIGPIPE, SIG_IGN)
 signal(SIGHUP, SIG_IGN)
 _ = setsid()
@@ -2394,12 +2306,25 @@ let runDir = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
 try? FileManager.default.createDirectory(at: runDir, withIntermediateDirectories: true)
 
 var customControlSock: String? = nil
+var parentPID: pid_t = 0
 let cliArgs = Array(CommandLine.arguments.dropFirst())
 if let idx = cliArgs.firstIndex(of: "--control-socket"), idx + 1 < cliArgs.count {
     customControlSock = cliArgs[idx + 1]
 }
+if let idx = cliArgs.firstIndex(of: "--parent-pid"), idx + 1 < cliArgs.count,
+   let parsed = Int32(cliArgs[idx + 1]), parsed > 1 {
+    parentPID = parsed
+}
 let controlSockPath = customControlSock ?? runDir.appendingPathComponent("overlay.sock").path
 let pidFilePath = runDir.appendingPathComponent("overlay.pid").path
+let lockFilePath = controlSockPath + ".lock"
+let instanceLockFD = Darwin.open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+if instanceLockFD >= 0 {
+    if flock(instanceLockFD, LOCK_EX | LOCK_NB) != 0 {
+        Darwin.close(instanceLockFD)
+        exit(0)
+    }
+}
 private let daemon: OverlayDaemon
 do {
     daemon = try OverlayDaemon()
@@ -2409,7 +2334,23 @@ do {
 }
 daemon.startAcceptingNFS()
 
-// Bind Unix domain control socket (0600)
+private var parentExitSource: DispatchSourceProcess?
+if parentPID > 1 {
+    let src = DispatchSource.makeProcessSource(identifier: parentPID, eventMask: .exit, queue: DispatchQueue.global(qos: .utility))
+    src.setEventHandler {
+        daemon.unmountAll()
+        unlink(controlSockPath)
+        exit(0)
+    }
+    src.resume()
+    parentExitSource = src
+    if kill(parentPID, 0) != 0 && errno == ESRCH {
+        daemon.unmountAll()
+        unlink(controlSockPath)
+        exit(0)
+    }
+}
+
 unlink(controlSockPath)
 let ctlFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
 guard ctlFD >= 0 else {
@@ -2439,7 +2380,6 @@ chmod(controlSockPath, 0o600)
 if customControlSock == nil {
     try? "\(getpid())\n".write(toFile: pidFilePath, atomically: true, encoding: .utf8)
 }
-// Print ready line for callers inspecting stdout
 fputs("BOOBOX_OVERLAY_READY port=\(daemon.port) pid=\(getpid())\n", stdout)
 fflush(stdout)
 

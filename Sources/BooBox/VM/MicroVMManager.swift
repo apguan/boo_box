@@ -53,9 +53,6 @@ struct VMForwardedPort: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Manages one live Apple Silicon arm64 Linux microVM backed by Virtualization.framework.
-/// Accepts multiple concurrent PTY attachments over a local Unix socket (`socketPath`)
-/// and multiplexes each attachment onto a dedicated guest vsock connection (port 5123).
 final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     let id: UUID
     let instanceDir: URL
@@ -102,7 +99,7 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             var sa = sockaddr_in()
             sa.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             sa.sin_family = sa_family_t(AF_INET)
-            sa.sin_port = 0 // OS picks a guaranteed-free ephemeral host loopback port
+            sa.sin_port = 0
             sa.sin_addr = in_addr(s_addr: UInt32(INADDR_LOOPBACK).bigEndian)
             let bound = withUnsafePointer(to: &sa) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -302,7 +299,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         self.instanceDir = cachesBase.appendingPathComponent(id.uuidString, isDirectory: true)
         self.rootfsURL = instanceDir.appendingPathComponent("rootfs.ext4")
 
-        // Keep Unix socket path short (<104 bytes limit on macOS sockaddr_un)
         let shortID = id.uuidString.prefix(12).lowercased()
         self.socketPath = "/tmp/boobox-\(shortID).sock"
 
@@ -310,11 +306,9 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
 
         try FileManager.default.createDirectory(at: instanceDir, withIntermediateDirectories: true)
 
-        // Instant zero-copy APFS clone of base ext4 rootfs
         _ = try? FileManager.default.removeItem(at: rootfsURL)
         let rc = clonefile(assets.baseRootfsURL.path, rootfsURL.path, 0)
         if rc != 0 {
-            // Fallback to regular copy if source/dest are on different volumes
             do {
                 try FileManager.default.copyItem(at: assets.baseRootfsURL, to: rootfsURL)
             } catch {
@@ -340,8 +334,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         }
     }
 
-    // MARK: - VZVirtualMachine Configuration & Boot
-
     private func configureAndStartVM(kernelURL: URL) throws {
         let cfg = VZVirtualMachineConfiguration()
 
@@ -352,14 +344,11 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         let vmCfg = BooBoxConfigManager.currentSnapshot().applying(overrides: overrides).privateVM
         cfg.cpuCount = vmCfg.clampedCPUCount
         cfg.memorySize = UInt64(vmCfg.clampedMemoryMB) * 1024 * 1024
-        // Rootfs block device (APFS-cloned ext4)
         let diskAttachment = try VZDiskImageStorageDeviceAttachment(url: rootfsURL, readOnly: false)
         cfg.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
 
-        // Vsock device for multi-PTY multiplexing
         cfg.socketDevices = [VZVirtioSocketDeviceConfiguration()]
 
-        // Optional NAT network device (omitted in Offline mode for pure hypervisor air-gap)
         self.isOfflineMode = (vmCfg.networkMode == .offline)
         self.useHostProxy = vmCfg.useHostProxy
         if vmCfg.networkMode == .nat {
@@ -370,7 +359,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             cfg.networkDevices = []
         }
 
-        // Resolve optional Dockerfile / Containerfile (explicit or auto-detected inside sharedHostPath)
         var resolvedDockerfile: ParsedDockerfile? = nil
         if let found = DockerfileParser.resolveDockerfile(for: vmCfg),
            let parsed = try? DockerfileParser.parse(at: found.url, contextDirectoryURL: found.contextDir) {
@@ -379,7 +367,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         self.parsedDockerfile = resolvedDockerfile
         self.dockerfileExposedPorts = Self.parseExposedTCPPorts(from: resolvedDockerfile?.exposedPorts ?? [])
 
-        // VirtioFS shares: optional host folder (/mnt/host) + optional temporary read-only Dockerfile COPY context (/mnt/context)
         var fsDevices: [VZDirectorySharingDeviceConfiguration] = []
         let sharedURL = vmCfg.resolvedSharedHostURL
         if let sharedURL {
@@ -400,7 +387,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
                 self.dockerfileContextUsesHostShare = true
             } else {
                 let ctxDevice = VZVirtioFileSystemDeviceConfiguration(tag: "boobox_dfctx")
-                // Strictly read-only, unmounted right after Dockerfile COPY provisioning completes
                 let ctxDir = VZSharedDirectory(url: ctxURL, readOnly: true)
                 ctxDevice.share = VZSingleDirectoryShare(directory: ctxDir)
                 fsDevices.append(ctxDevice)
@@ -408,10 +394,8 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             }
         }
         cfg.directorySharingDevices = fsDevices
-        // Entropy device
         cfg.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
 
-        // Serial console capture for boot readiness + error diagnostics
         let consolePipe = Pipe()
         let serialCfg = VZVirtioConsoleDeviceSerialPortConfiguration()
         serialCfg.attachment = VZFileHandleSerialPortAttachment(
@@ -493,8 +477,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         }
     }
 
-    /// Runs configured Dockerfile setup, custom startup script, and optional opted-in env vars
-    /// inside a fresh Private VM over an internal vsock session.
     private func runConfiguredProvisioningIfNeeded() {
         let effectiveCfg = BooBoxConfigManager.currentSnapshot().applying(overrides: overrides)
         let setup = effectiveCfg.ephemeralSetup
@@ -522,7 +504,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             scriptLines.append("mkdir -p /mnt/context && mount -t virtiofs boobox_dfctx /mnt/context -o ro 2>/dev/null || mount -t virtiofs boobox_dfctx /mnt/context 2>/dev/null || true")
         }
         if let vmProxy {
-            // Install boo_box local proxy public CA into Linux system trust store so curl, git, gh, node, bun, python, Go, etc. trust Selective MITM natively!
             if let caPEM = vmProxy.caCertPEM, !caPEM.isEmpty {
                 let caB64 = Data(caPEM.utf8).base64EncodedString()
                 scriptLines.append("mkdir -p /usr/local/share/ca-certificates /etc/ssl/certs")
@@ -573,7 +554,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             scriptLines.append(dockerfile.generateProvisioningScript(contextMountPoint: ctxPoint, isOffline: isOfflineMode && !hasProxyInternet))
         }
         if hasSeparateDockerfileContextMount {
-            // Immediately unmount temporary read-only COPY context so air-gapped VMs retain zero host mounts
             scriptLines.append("cd /root && (umount /mnt/context 2>/dev/null || umount -l /mnt/context 2>/dev/null || true) && rmdir /mnt/context 2>/dev/null || true")
         }
         if !customScript.isEmpty {
@@ -601,7 +581,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
                         let handshake = "COLS=80 ROWS=24 TERM=dumb CWD=/root\n"
                         Self.sendRawBytes(fd: fd, data: Data(handshake.utf8))
                         Self.sendFramedData(fd: fd, payload: Data(command.utf8))
-                        // Wait until guest shell exits (EOF or MSG_EXIT frame)
                         var buf = [UInt8](repeating: 0, count: 1024)
                         while true {
                             let n = Darwin.read(fd, &buf, buf.count)
@@ -630,14 +609,12 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
 
     private static func sendFramedData(fd: Int32, payload: Data) {
         var frame = Data(capacity: 5 + payload.count)
-        frame.append(0x01) // MSG_DATA
+        frame.append(0x01)
         var beLen = UInt32(payload.count).bigEndian
         withUnsafeBytes(of: &beLen) { frame.append(contentsOf: $0) }
         frame.append(payload)
         sendRawBytes(fd: fd, data: frame)
     }
-
-    // MARK: - Local Unix Socket Multiplexer -> Guest Vsock Port 5123
 
     private func startUnixSocketListener() throws {
         unlink(socketPath)
@@ -694,7 +671,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
                 if errno == EINTR { continue }
                 break
             }
-            // Prevent SIGPIPE from killing host app if a client disconnects mid-write
             var one: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
 
@@ -740,8 +716,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         }
     }
 
-    /// Bidirectional full-duplex relay between boobox-attach Unix fd and guest VZVirtioSocketConnection.
-    /// Keeps `vsockConnection` strongly retained for the lifetime of both relay directions.
     private func splice(clientFD: Int32, vsockConnection: VZVirtioSocketConnection) {
         let guestFD = vsockConnection.fileDescriptor
         var one: Int32 = 1
@@ -749,7 +723,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
 
         let group = DispatchGroup()
 
-        // Client (Ghostty PTY shim) -> Guest VM
         group.enter()
         DispatchQueue.global(qos: .userInteractive).async {
             Self.pump(from: clientFD, to: guestFD)
@@ -757,7 +730,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
             group.leave()
         }
 
-        // Guest VM -> Client (Ghostty PTY shim)
         group.enter()
         DispatchQueue.global(qos: .userInteractive).async {
             Self.pump(from: guestFD, to: clientFD)
@@ -767,7 +739,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
 
         group.notify(queue: DispatchQueue.global(qos: .utility)) {
             close(clientFD)
-            // Keep vsockConnection alive until both directions finish, then close cleanly
             withExtendedLifetime(vsockConnection) {
                 vsockConnection.close()
             }
@@ -797,8 +768,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         }
     }
 
-    // MARK: - Automatic Per-VM vsock:5124 TCP Port Forwarding
-
     private static func parseExposedTCPPorts(from specs: [String]) -> Set<UInt16> {
         var result: Set<UInt16> = []
         for raw in specs {
@@ -813,10 +782,8 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     }
 
     private func startPortForwardingSubsystem() {
-        // 1. Immediately bind host loopback listeners for any Dockerfile EXPOSE ports
         reconcileForwardedPorts(liveGuestPorts: [])
 
-        // 2. Poll guest /proc/net/tcp[6] via vsock:5124 every 1.5s to auto-discover live servers
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + 0.6, repeating: 1.5)
         timer.setEventHandler { [weak self] in
@@ -946,7 +913,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
                     nonisolated(unsafe) let retainedConn = conn
                     DispatchQueue.global(qos: .userInitiated).async {
                         Self.sendRawBytes(fd: vsockFD, data: Data("TCP \(guestPort)\n".utf8))
-                        // Read guest handshake reply ("OK\n" or "ERR\n")
                         var lineBytes: [UInt8] = []
                         var ch: UInt8 = 0
                         while lineBytes.count < 32 {
@@ -1001,8 +967,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         for l in listeners { l.stop() }
     }
 
-    // MARK: - Lifecycle / Teardown
-
     func stop() {
         stopSync()
     }
@@ -1041,8 +1005,6 @@ final class SandboxVM: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
         emitState(.stopped)
     }
 
-    // MARK: - VZVirtualMachineDelegate
-
     func guestDidStop(_ virtualMachine: VZVirtualMachine) {
         emitState(.stopped)
     }
@@ -1060,7 +1022,6 @@ final class MicroVMManager {
     private var warmVM: SandboxVM?
 
     private init() {
-        // Clean up any stale sockets/temp VMs from prior crashed launches
         cleanupStaleTempFiles()
     }
 
@@ -1112,7 +1073,6 @@ final class MicroVMManager {
     ) throws -> (vm: SandboxVM, attachBinary: URL, fromWarmPool: Bool) {
         let assets = try resolveGuestAssets()
 
-        // Only pop from the global warm pool when the VM uses default global compute/network/mount settings
         if !overrides.hasPrivateVMOverrides, let prewarmed = warmVM {
             warmVM = nil
             vms[sessionID] = prewarmed
@@ -1128,8 +1088,6 @@ final class MicroVMManager {
         return (vm, assets.attachBinaryURL, false)
     }
 
-    /// Pre-boots 1 idle arm64 Linux microVM in the background (~35–45 MB idle RSS)
-    /// so the next ⌘T or Reset pops an already-running VM in <1 ms.
     func scheduleWarmPoolReplenish() {
         guard BooBoxConfigManager.currentSnapshot().privateVM.prewarmPool else { return }
         guard warmVM == nil else { return }
@@ -1142,15 +1100,11 @@ final class MicroVMManager {
         }
     }
 
-    /// Tears down any pre-warmed Private VM so the next Private VM uses updated setup packages/scripts.
     func invalidateWarmPool() {
         warmVM?.stop()
         warmVM = nil
     }
 
-    func vm(for sessionID: UUID) -> SandboxVM? {
-        vms[sessionID]
-    }
 
     func destroyVM(for sessionID: UUID) {
         if let vm = vms.removeValue(forKey: sessionID) {

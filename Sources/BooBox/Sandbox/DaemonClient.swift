@@ -12,9 +12,6 @@ struct DaemonPaneStatus: Codable, Equatable, Sendable {
     let hasClient: Bool
 }
 
-/// Host client for `booboxd` (`~/boo_box/run/booboxd.sock`).
-/// Spawns and manages detached macOS Sandbox PTY panes so shells and coding agents
-/// survive `boo_box.app` quits, crashes, and auto-updates cleanly.
 final class DaemonClient: @unchecked Sendable {
     static let shared = DaemonClient()
 
@@ -55,7 +52,6 @@ final class DaemonClient: @unchecked Sendable {
         return nil
     }
 
-    /// Returns `true` if `booboxd` is already running and responsive on `booboxd.sock` (fast 350ms timeout).
     func ping() -> (alive: Bool, livePanes: Int) {
         guard let resp = sendCommand(["op": "ping"], timeoutMs: 350),
               let obj = try? JSONSerialization.jsonObject(with: resp) as? [String: Any],
@@ -65,7 +61,6 @@ final class DaemonClient: @unchecked Sendable {
         return (true, obj["livePanes"] as? Int ?? 0)
     }
 
-    /// Ensures `booboxd` is running as a detached background daemon (self-heals stale/wedged sockets in <500ms).
     @discardableResult
     func ensureRunning() -> Bool {
         if ping().alive { return true }
@@ -74,7 +69,6 @@ final class DaemonClient: @unchecked Sendable {
         defer { startLock.unlock() }
         if ping().alive { return true }
 
-        // Self-heal: if a stale/wedged booboxd left booboxd.sock unresponsive, reap its PID and unlink the socket
         if FileManager.default.fileExists(atPath: controlSocketPath) {
             if let pidStr = try? String(contentsOfFile: pidFilePath, encoding: .utf8),
                let stalePID = Int32(pidStr.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -88,6 +82,10 @@ final class DaemonClient: @unchecked Sendable {
         guard let bin = resolveDaemonBinaryURL() else { return false }
         let proc = Process()
         proc.executableURL = bin
+        let customDir = ProcessInfo.processInfo.environment["BOOBOX_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let customDir, !customDir.isEmpty {
+            proc.arguments = ["--parent-pid", String(getpid())]
+        }
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -97,7 +95,6 @@ final class DaemonClient: @unchecked Sendable {
             return false
         }
 
-        // Wait up to 1.2s for fresh booboxd.sock to become ready
         let deadline = Date().addingTimeInterval(1.2)
         while Date() < deadline {
             if ping().alive { return true }
@@ -106,7 +103,6 @@ final class DaemonClient: @unchecked Sendable {
         return false
     }
 
-    /// Spawns a detached PTY pane inside `booboxd` and returns its per-pane Unix attach socket path.
     func spawnPane(paneId: String, sessionId: String, cwd: String, command: String) -> String? {
         guard ensureRunning() else { return nil }
         guard let resp = sendCommand([
@@ -124,7 +120,6 @@ final class DaemonClient: @unchecked Sendable {
         return sock
     }
 
-    /// Lists all live panes currently hosted by `booboxd` (including foreground busy status).
     func listPanes() -> [DaemonPaneStatus] {
         guard let resp = sendCommand(["op": "list"], timeoutMs: 500) else { return [] }
         struct ListResp: Decodable {

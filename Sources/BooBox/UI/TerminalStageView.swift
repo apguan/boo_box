@@ -1,9 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Persistent AppKit stage hosting all live session split trees.
-/// Inactive sessions are hidden + occluded rather than dismantled, so switching
-/// sessions or flipping the sidebar Left <-> Right never tears down Metal surfaces.
 @MainActor
 final class TerminalStageView: NSView {
     private var sessionContainers: [UUID: NSView] = [:]

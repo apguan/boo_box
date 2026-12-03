@@ -2,7 +2,6 @@ import AppKit
 import GhosttyKit
 import UniformTypeIdentifiers
 
-/// Actions emitted by libghostty that the session/window manager handles.
 enum GhosttyHostAction: Sendable {
     case newTab
     case closeTab(mode: Int32)
@@ -99,7 +98,6 @@ final class GhosttyRuntime {
         self.app = appHandle
         self.initialized = true
 
-        // Sync macOS appearance
         syncColorScheme()
     }
 
@@ -154,7 +152,6 @@ final class GhosttyRuntime {
             let shellIntegration = (path as NSString).appendingPathComponent("shell-integration")
             if fm.fileExists(atPath: shellIntegration) {
                 setenv("GHOSTTY_RESOURCES_DIR", path, 1)
-                // Ensure terminfo is discoverable if running outside .app bundle
                 let parent = (path as NSString).deletingLastPathComponent
                 let terminfoDir = (parent as NSString).appendingPathComponent("terminfo")
                 if fm.fileExists(atPath: terminfoDir) {
@@ -204,8 +201,6 @@ final class GhosttyRuntime {
             )
         )
     }
-
-    // MARK: - Action Dispatch
 
     fileprivate func handleAction(target: ghostty_target_s, action: ghostty_action_s) -> Bool {
         let targetSurfaceView: TerminalSurfaceView? = {
@@ -417,8 +412,6 @@ final class GhosttyRuntime {
         }
     }
 }
-
-// MARK: - C Runtime Callbacks (File-level @convention(c))
 
 private func ghosttyWakeupCallback(_ userdata: UnsafeMutableRawPointer?) {
     guard let userdata else { return }

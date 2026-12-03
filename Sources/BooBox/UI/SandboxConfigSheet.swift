@@ -2,14 +2,12 @@ import AppKit
 import SwiftUI
 
 private enum SandboxJumpSection: String, Identifiable, Hashable {
-    // macOS Sandbox sections (all rendered on one continuous page)
     case network = "Network"
     case secrets = "Secrets"
     case environment = "Environment"
     case access = "Host Access"
     case resources = "Resources"
 
-    // Private Linux MicroVM sections (all rendered on one continuous page)
     case vmCompute = "Compute"
     case vmIsolation = "Network & Share"
     case vmDockerfile = "Dockerfile"
@@ -106,8 +104,6 @@ private final class SandboxConfigDraftState: ObservableObject {
     }
 }
 
-/// Single-page per-sandbox configuration sheet with a left section jump rail.
-/// Every option lives on one scrollable page; clicking a section on the left scrolls straight to it.
 struct SandboxConfigSheet: View {
     @ObservedObject var store: SessionStore
     let target: SandboxConfigTarget
@@ -201,12 +197,10 @@ struct SandboxConfigSheet: View {
     var body: some View {
         ScrollViewReader { proxy in
             HStack(spacing: 0) {
-                // Left section jump rail
                 leftRail(scrollProxy: proxy)
 
                 Divider()
 
-                // Right single scrollable page + sticky footer
                 VStack(spacing: 0) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 6) {
@@ -245,7 +239,6 @@ struct SandboxConfigSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .onAppear {
-                // Prevent macOS from auto-focusing the KEY TextField down the page and scrolling past the header
                 DispatchQueue.main.async {
                     NSApp.keyWindow?.makeFirstResponder(nil)
                     proxy.scrollTo("pageTop", anchor: .top)
@@ -254,8 +247,6 @@ struct SandboxConfigSheet: View {
         }
         .frame(width: 840, height: 620)
     }
-
-    // MARK: - Left Section Jump Rail
 
     private func leftRail(scrollProxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -387,7 +378,6 @@ struct SandboxConfigSheet: View {
             .padding(.top, 24)
             .id(section)
     }
-    // MARK: - macOS Sandbox Sections
 
     private var macNetworkCard: some View {
         let globalMode = configManager.config.secretsNetwork.egressMode
@@ -708,8 +698,6 @@ struct SandboxConfigSheet: View {
         }
     }
 
-    // MARK: - Private Linux MicroVM Sections
-
     private var vmComputeCard: some View {
         let globalVM = configManager.config.privateVM
         let cpuBinding = Binding<Int>(
@@ -917,8 +905,6 @@ struct SandboxConfigSheet: View {
         }
     }
 
-    // MARK: - Shared Env Vars Card
-
     private func envVarsCard(subtitle: String) -> some View {
         sheetCard(title: "Environment Variables") {
             VStack(alignment: .leading, spacing: 8) {
@@ -978,8 +964,6 @@ struct SandboxConfigSheet: View {
         }
     }
 
-    // MARK: - Footer
-
     private var footerBar: some View {
         HStack(spacing: 8) {
             Spacer()
@@ -1013,8 +997,6 @@ struct SandboxConfigSheet: View {
         .padding(.horizontal, 36)
         .padding(.vertical, 18)
     }
-
-    // MARK: - Actions & Helpers
 
     private func commit(restart: Bool) {
         switch target {

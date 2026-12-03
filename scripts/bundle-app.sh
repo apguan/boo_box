@@ -29,7 +29,6 @@ if [ -f "$ROOT/Resources/boo_box.icns" ]; then
     cp "$ROOT/Resources/boo_box.icns" "$APP_BUNDLE/Contents/Resources/boo_box.icns"
 fi
 
-# Bundle `boo` and `boobox-env` CLI scripts under Resources/bin (keeps Contents/MacOS Mach-O-only for codesign)
 mkdir -p "$APP_BUNDLE/Contents/Resources/bin"
 if [ -f "$ROOT/scripts/boo" ]; then
     cp "$ROOT/scripts/boo" "$APP_BUNDLE/Contents/Resources/bin/boo"
@@ -43,7 +42,6 @@ if [ -f "$ROOT/scripts/boobox-setup-github" ]; then
     cp "$ROOT/scripts/boobox-setup-github" "$APP_BUNDLE/Contents/Resources/bin/boobox-setup-github"
     chmod +x "$APP_BUNDLE/Contents/Resources/bin/boobox-setup-github"
 fi
-# Bundle version-matched Ghostty 1.4.0 terminfo & shell integration
 GHOSTTY_RES="/Applications/Ghostty.app/Contents/Resources"
 if [ -d "$GHOSTTY_RES/terminfo" ]; then
     cp -R "$GHOSTTY_RES/terminfo" "$APP_BUNDLE/Contents/Resources/terminfo"
@@ -52,7 +50,6 @@ if [ -d "$GHOSTTY_RES/ghostty" ]; then
     cp -R "$GHOSTTY_RES/ghostty" "$APP_BUNDLE/Contents/Resources/ghostty"
 fi
 
-# Bundle Linux microVM kernel + sparse APFS-cloned Alpine rootfs (zero extra disk blocks via cp -c)
 if [ -f "$ROOT/Resources/vm/vmlinux-arm64" ] && [ -f "$ROOT/Resources/vm/rootfs.ext4" ]; then
     cp -c "$ROOT/Resources/vm/vmlinux-arm64" "$APP_BUNDLE/Contents/Resources/vm/vmlinux-arm64" \
         || cp "$ROOT/Resources/vm/vmlinux-arm64" "$APP_BUNDLE/Contents/Resources/vm/vmlinux-arm64"
@@ -126,7 +123,6 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Sign nested helpers first, then main app with Virtualization.framework entitlement
 codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/boobox-attach"
 codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/boobox-clone"
 codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/boobox-proxy"
@@ -134,7 +130,6 @@ codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/booboxd"
 codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/boobox-overlay"
 codesign --force --sign - --entitlements "$ROOT/Resources/boo_box.entitlements" "$APP_BUNDLE"
 
-# Record built app path for portable `boo` CLI lookup & install/update `~/.local/bin/boo`
 mkdir -p "$HOME/boo_box"
 printf '%s\n' "$APP_BUNDLE" > "$HOME/boo_box/.app-path"
 printf '%s\n' "$ROOT" > "$HOME/boo_box/.repo-path"

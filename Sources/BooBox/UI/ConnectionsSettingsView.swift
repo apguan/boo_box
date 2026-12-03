@@ -18,16 +18,13 @@ private final class ConnectionsUIState: ObservableObject {
     @Published var mcpInstalledByID: [String: Set<MCPAgentTarget>] = [:]
     @Published var githubAccountLabel: String? = nil
 
-    /// Active OAuth sign-in state (service ID, live message, optional GitHub device code).
     @Published var signingInServiceID: String? = nil
     @Published var signingInMessage: String? = nil
     @Published var signingInDeviceCode: String? = nil
 
-    /// Optional collapsed inline fine-grained PAT override under GitHub.
     @Published var editingGitHubPAT: Bool = false
     @Published var draftGitHubPAT: String = ""
 
-    /// Busy ID for MCP toggle / sync actions.
     @Published var busyID: String? = nil
 
     @Published var statusBanner: String? = nil
@@ -66,7 +63,6 @@ struct ConnectionsSettingsTab: View {
     @ObservedObject var configManager: BooBoxConfigManager
     @StateObject private var state = ConnectionsUIState()
 
-    /// OAuth MCP services (excluding GitHub, which lives in the dedicated Sandbox Shell Auth card).
     private var oauthMCPServices: [OAuthServicePreset] {
         OAuthFlowManager.oauthServices.filter { $0.id != "github" }
     }
@@ -75,10 +71,8 @@ struct ConnectionsSettingsTab: View {
         OAuthFlowManager.oauthServices.first { $0.id == "github" }
     }
 
-    /// Agent-managed OAuth MCPs (install config in 1 click; agent opens browser OAuth on first call).
     private static let agentOAuthMCPIDs: [String] = ["figma", "slack"]
 
-    /// Zero-login / local MCPs (no external OAuth flow needed).
     private static let noLoginMCPIDs: [String] = [
         "context7",
         "cloudflare-docs",
@@ -119,7 +113,6 @@ struct ConnectionsSettingsTab: View {
                     subtitle: "Two clean layers: Sandbox Git auth for your terminal shells, and 1-click MCP servers for your coding agents."
                 )
 
-                // Live OAuth in-progress banner (with Cancel + optional GitHub device code)
                 if let activeID = state.signingInServiceID, let msg = state.signingInMessage {
                     HStack(spacing: 10) {
                         ProgressView().controlSize(.small)
@@ -151,7 +144,6 @@ struct ConnectionsSettingsTab: View {
                     .id("oauth-banner-\(activeID)")
                 }
 
-                // Result / error feedback banner
                 if let msg = state.statusBanner, state.signingInServiceID == nil {
                     HStack(spacing: 8) {
                         Image(systemName: state.statusIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
@@ -179,7 +171,6 @@ struct ConnectionsSettingsTab: View {
                     )
                 }
 
-                // SECTION 1: SANDBOX SHELL AUTH (Terminal `git` & `gh` commands)
                 if let gh = githubService {
                     SettingsCard(title: "Sandbox Shell Auth (Terminal Commands)") {
                         VStack(alignment: .leading, spacing: 10) {
@@ -188,10 +179,8 @@ struct ConnectionsSettingsTab: View {
                     }
                 }
 
-                // SECTION 2: AGENT MCP SERVERS (Explicitly scoped to OMP / OpenCode / Claude / Codex / Gemini)
                 SettingsCard(title: "Agent MCP Servers (\(connectedMCPCount) active)") {
                     VStack(alignment: .leading, spacing: 12) {
-                        // Agent target pills + search inside the MCP card so scope is unmistakable
                         HStack(spacing: 6) {
                             Text("Sync to:")
                                 .font(.system(size: 11, weight: .medium))
@@ -223,7 +212,6 @@ struct ConnectionsSettingsTab: View {
                             Spacer()
                         }
 
-                        // Filter pills + search
                         HStack(spacing: 6) {
                             ForEach(MCPFilter.allCases) { f in
                                 let active = state.mcpFilter == f
@@ -272,7 +260,6 @@ struct ConnectionsSettingsTab: View {
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
 
-                        // 2a. 1-Click Browser OAuth MCPs
                         if state.mcpFilter == .all || state.mcpFilter == .oauth {
                             let oauthMCPs = oauthMCPServices.filter {
                                 matchesSearch($0.name, $0.subtitle, $0.id)
@@ -282,7 +269,6 @@ struct ConnectionsSettingsTab: View {
                                 oauthMCPRow(service)
                             }
 
-                            // Agent-managed OAuth MCPs (Figma, Slack) — honestly labeled
                             let agentOAuths = Self.agentOAuthMCPIDs.compactMap { ConnectionsManager.mcpPreset(id: $0) }.filter {
                                 matchesSearch($0.name, $0.subtitle, $0.id)
                             }
@@ -292,7 +278,6 @@ struct ConnectionsSettingsTab: View {
                             }
                         }
 
-                        // 2b. No-Login Local & Docs MCPs
                         if state.mcpFilter == .all || state.mcpFilter == .tools {
                             let tools = Self.noLoginMCPIDs.compactMap { ConnectionsManager.mcpPreset(id: $0) }.filter {
                                 matchesSearch($0.name, $0.subtitle, $0.id)
@@ -306,7 +291,6 @@ struct ConnectionsSettingsTab: View {
                     }
                 }
 
-                // SECTION 3: CLEAN LINKS TO EXISTING SPECIALIZED TABS (ZERO DUPLICATION)
                 HStack(spacing: 12) {
                     jumpLinkButton(
                         title: "LLM API Keys (Proxy Vault)",
@@ -333,8 +317,6 @@ struct ConnectionsSettingsTab: View {
             state.refreshStatus(config: configManager.config)
         }
     }
-
-    // MARK: - Section 1: GitHub Shell Row
 
     private func githubShellRow(_ service: OAuthServicePreset) -> some View {
         let isConnected = isGitHubConnected
@@ -426,8 +408,6 @@ struct ConnectionsSettingsTab: View {
             }
         }
     }
-
-    // MARK: - Section 2: MCP Rows
 
     private func oauthMCPRow(_ service: OAuthServicePreset) -> some View {
         let isConnected = state.oauthConnectedByID[service.id] == true
@@ -620,8 +600,6 @@ struct ConnectionsSettingsTab: View {
         }
         .buttonStyle(.plain)
     }
-
-    // MARK: - Actions
 
     private func toggleTargetAgent(_ agent: MCPAgentTarget) {
         var current = activeTargetAgents

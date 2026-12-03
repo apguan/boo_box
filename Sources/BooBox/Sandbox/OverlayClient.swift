@@ -1,10 +1,6 @@
 import Darwin
 import Foundation
 
-/// Host-side client for the persistent `boobox-overlay` NFSv3 Copy-on-Write daemon (`~/boo_box/run/overlay.sock`).
-///
-/// Mirrors `DaemonClient` and `SecretsVaultManager`: launches `boobox-overlay` detached so active
-/// session overlay mounts survive `boo_box.app` quits, restarts, and auto-updates seamlessly.
 final class OverlayClient: @unchecked Sendable {
     static let shared = OverlayClient()
 
@@ -35,7 +31,6 @@ final class OverlayClient: @unchecked Sendable {
         return 0
     }
 
-    /// Ensures the detached `boobox-overlay` host daemon is running and returns its loopback TCP port.
     @discardableResult
     func ensureDaemonRunning() throws -> UInt16 {
         if let reply = sendControl(["op": "ping"]),
@@ -54,13 +49,14 @@ final class OverlayClient: @unchecked Sendable {
         let proc = Process()
         proc.executableURL = binURL
         let customDir = ProcessInfo.processInfo.environment["BOOBOX_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        proc.arguments = (customDir?.isEmpty == false) ? ["--control-socket", controlSocketPath] : []
+        proc.arguments = (customDir?.isEmpty == false)
+            ? ["--control-socket", controlSocketPath, "--parent-pid", String(getpid())]
+            : []
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
 
-        // Wait up to 4 seconds for overlay.sock to accept ping
         let deadline = Date().addingTimeInterval(4.0)
         while Date() < deadline {
             if let reply = sendControl(["op": "ping"]),
@@ -76,8 +72,6 @@ final class OverlayClient: @unchecked Sendable {
         throw MacSandboxError.cloneFailed("Timed out waiting for boobox-overlay daemon to start.")
     }
 
-    /// Mounts `lowerDir` read-only under a Copy-on-Write overlay at `mountPoint` (~20 ms, O(1) for any size).
-    /// Returns the daemon's localhost TCP port so Seatbelt can block sandbox access to it.
     @discardableResult
     func mount(
         sessionID: String,
@@ -112,7 +106,6 @@ final class OverlayClient: @unchecked Sendable {
         return port
     }
 
-    /// Cleanly unmounts an overlay session (and falls back to direct `umount` if daemon isn't running).
     func unmount(sessionID: String, mountPoint: String) {
         _ = sendControl(["op": "unmount", "sessionId": sessionID], timeoutSeconds: 8)
         if Self.isPathNFSMounted(mountPoint) {

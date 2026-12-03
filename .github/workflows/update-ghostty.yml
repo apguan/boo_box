@@ -1,0 +1,67 @@
+name: Update GhosttyKit
+
+on:
+  schedule:
+    - cron: "0 9 * * 1" # Weekly on Monday at 09:00 UTC
+  workflow_dispatch:
+    inputs:
+      allow_major:
+        description: "Allow major version bumps (e.g. 1.x -> 2.x)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update-ghosttykit:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check and verify GhosttyKit update
+        id: update
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x scripts/update-ghostty.sh
+          OLD_VER="$(sed -nE 's/.*GhosttyKit", exact: "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' Package.swift | head -n 1)"
+          FLAGS=(--bundle)
+          if [[ "${{ inputs.allow_major }}" == "true" ]]; then
+            FLAGS+=(--allow-major)
+          fi
+          ./scripts/update-ghostty.sh "${FLAGS[@]}"
+          NEW_VER="$(sed -nE 's/.*GhosttyKit", exact: "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' Package.swift | head -n 1)"
+          echo "old_ver=$OLD_VER" >> "$GITHUB_OUTPUT"
+          echo "new_ver=$NEW_VER" >> "$GITHUB_OUTPUT"
+          if [[ "$OLD_VER" != "$NEW_VER" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update Pull Request
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OLD_VER="${{ steps.update.outputs.old_ver }}"
+          NEW_VER="${{ steps.update.outputs.new_ver }}"
+          BRANCH="chore/update-ghosttykit-${NEW_VER}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add Package.swift Package.resolved
+          git commit -m "chore(deps): update GhosttyKit ${OLD_VER} -> ${NEW_VER}"
+          git push -f origin "$BRANCH"
+          if gh pr list --head "$BRANCH" --state open --json number --jq 'length' | grep -q '^0$'; then
+            gh pr create \
+              --title "chore(deps): update GhosttyKit ${OLD_VER} -> ${NEW_VER}" \
+              --body "Automated GhosttyKit bump verified with \`swift build -c release\`, \`./scripts/bundle-app.sh release\`, and \`codesign --verify --deep --strict\` on \`macos-15\`.
+
+Release notes: https://github.com/loeschg/GhosttyKit/releases/tag/${NEW_VER}" \
+              --base main \
+              --head "$BRANCH"
+          fi

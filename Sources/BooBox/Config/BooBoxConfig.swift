@@ -3,7 +3,6 @@ import Foundation
 import SwiftUI
 
 enum BooBoxPaths {
-    /// Root boo_box state directory (`~/boo_box` by default; overridable via `BOOBOX_DATA_DIR` for isolated profiles/tests).
     nonisolated static var rootDirURL: URL {
         if let raw = ProcessInfo.processInfo.environment["BOOBOX_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
@@ -19,8 +18,6 @@ enum BooBoxPaths {
         return realHome.appendingPathComponent("boo_box", isDirectory: true)
     }
 }
-
-// MARK: - Config Schema (~/boo_box/config.json)
 
 enum PackageCacheAccessMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case readWrite = "read_write"
@@ -65,17 +62,11 @@ struct EnvVarEntry: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct EphemeralSetupConfig: Codable, Equatable, Sendable {
-    /// Shell commands executed automatically inside every fresh Private VM (Alpine Linux).
     var privateVMSetupScript: String = ""
-    /// Shell commands executed once when a new macOS Sandbox session is created.
     var sandboxSetupScript: String = ""
-    /// Explicit KEY=VALUE environment variables injected into opted-in session types.
     var envVars: [EnvVarEntry] = []
-    /// Inject envVars into macOS Sandbox sessions via $HOME/.boobox-env.sh (0600, sourced by .zshrc).
     var injectEnvIntoMacSandbox: Bool = true
-    /// Opt-in: inject envVars into Private VMs via /root/.boobox-env.sh (0600, sourced by /root/.zshrc).
     var injectEnvIntoPrivateVM: Bool = false
-    /// Optional extra read-only host paths (e.g. ~/.config/omp) allowed inside macOS Sandbox sessions.
     var sandboxExtraReadPaths: [String] = []
 
     var hasPrivateVMProvisioning: Bool {
@@ -148,18 +139,13 @@ struct PackageCacheConfig: Codable, Equatable, Sendable {
 }
 
 struct AppearanceConfig: Codable, Equatable, Sendable {
-    /// Ghostty theme name (nil = inherit ~/.config/ghostty/config).
     var themeName: String? = nil
-    /// Optional Ghostty font size override (nil = inherit ~/.config/ghostty/config).
     var fontSize: Double? = nil
-    /// Background opacity (0.75 ... 1.0).
     var backgroundOpacity: Double = 1.0
 }
 
 enum WorkspaceIsolationMode: String, Codable, CaseIterable, Sendable, Identifiable {
-    /// O(1) ~20 ms localhost NFSv3 Copy-on-Write overlay (handles multi-million-file repos & folders instantly).
     case overlay = "overlay"
-    /// Eager APFS clonefile(2) snapshot (frozen point-in-time copy with raw native APFS syscall speed).
     case apfsClone = "apfsClone"
 
     var id: String { rawValue }
@@ -173,30 +159,17 @@ enum WorkspaceIsolationMode: String, Codable, CaseIterable, Sendable, Identifiab
 }
 
 struct GeneralConfig: Codable, Equatable, Sendable {
-    /// How project folders are materialized into sandboxes (`overlay` = ~20 ms O(1) CoW; `apfsClone` = frozen APFS copy).
     var workspaceMode: WorkspaceIsolationMode = .overlay
-    /// Prompt with a warning alert before permanently deleting a session directory.
     var confirmBeforeDeletingSession: Bool = true
-    /// Automatically name sessions from repo, Git branch, sub-package, or agent title until manually renamed.
     var autoNameSessions: Bool = true
-    /// Exclude `.env` / `.env.*` files (except `.env.example`/`.sample`/`.template`) when opening a project folder.
     var excludeEnvFilesWhenCloning: Bool = false
-    /// Optional slim clone (APFS Clone mode): skip `node_modules`, `.next`, `.turbo`, `.venv`, `target`, `.build`.
     var skipHeavyDirsWhenCloning: Bool = false
-    /// Show a dismissible confirmation alert before opening http(s) websites clicked inside sandboxed terminals.
-    /// Non-http(s) URL schemes (e.g. file://, custom app links) always ask in sandboxed tabs.
     var confirmOpeningWebLinks: Bool = true
-    /// Automatically check `apguan/boo_box` on GitHub for new releases/updates on launch and periodically.
     var autoUpdateEnabled: Bool = true
-    /// When automatic updates are enabled, automatically download and install verified GitHub Release updates.
     var autoDownloadUpdates: Bool = false
-    /// Send native macOS notifications when unfocused tabs finish long commands, ring bells, or emit agent notifications.
     var desktopNotificationsEnabled: Bool = true
-    /// Remember open sessions across app restarts and auto-updates.
     var restoreSessionsOnLaunch: Bool = true
-    /// Run macOS Sandbox PTYs through `booboxd` so live shells and coding agents survive quits and auto-updates.
     var persistentSessionsEnabled: Bool = true
-    /// Tracks whether the user has completed or dismissed the interactive Initial Setup Assistant.
     var hasCompletedInitialSetup: Bool = false
 
     init(
@@ -244,8 +217,6 @@ struct GeneralConfig: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Private Linux MicroVM Configuration
-
 enum PrivateVMNetworkMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case nat = "nat"
     case offline = "offline"
@@ -268,25 +239,15 @@ enum PrivateVMNetworkMode: String, Codable, CaseIterable, Sendable, Identifiable
 }
 
 struct PrivateVMConfig: Codable, Equatable, Sendable {
-    /// Number of vCPUs allocated to each Private Linux MicroVM.
     var cpuCount: Int = PrivateVMConfig.defaultCPUCount
-    /// Guest RAM in MiB (lazily faulted by Apple Silicon hypervisor).
     var memoryMB: Int = 1024
-    /// Virtual network attachment mode.
     var networkMode: PrivateVMNetworkMode = .nat
-    /// Keep 1 standby Linux VM pre-booted after first VM launch for <1 ms spin-up.
     var prewarmPool: Bool = true
-    /// Optional host folder mounted via VirtioFS at `/mnt/host` inside Private VMs (empty = air-gapped).
     var sharedHostPath: String = ""
-    /// Mount optional VirtioFS folder read-only (recommended when sharing host files into a VM).
     var sharedHostReadOnly: Bool = true
-    /// Optional explicit Dockerfile / Containerfile path used to provision fresh Private Linux VMs.
     var dockerfilePath: String = ""
-    /// Automatically detect `Dockerfile` / `Containerfile` inside `sharedHostPath` when `dockerfilePath` is empty.
     var autoDetectDockerfile: Bool = true
-    /// Mount Dockerfile context directory strictly read-only during provisioning to satisfy `COPY` instructions (unmounted afterward if VM has no host share).
     var dockerfileCopyContext: Bool = true
-    /// Route Private Linux VMs through host `boobox-proxy` over `vsock:5125` (gives phantom tokens, Selective MITM & allowlist even in Offline mode).
     var useHostProxy: Bool = true
 
     static var defaultCPUCount: Int {
@@ -361,8 +322,6 @@ struct PrivateVMConfig: Codable, Equatable, Sendable {
     }
 }
 
-// MARK: - Host Secret Vault & Egress Proxy Configuration
-
 enum EgressNetworkMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case full = "full"
     case allowlist = "allowlist"
@@ -406,17 +365,11 @@ enum VaultSecretSource: String, Codable, CaseIterable, Sendable, Identifiable {
 
 struct VaultSecretEntry: Codable, Equatable, Identifiable, Sendable {
     var id: UUID
-    /// Environment variable exposed inside sandboxes as a worthless phantom token (`bbx_ph_...`).
     var envVar: String
-    /// Where the real secret value lives on the trusted host (never written to config.json).
     var source: VaultSecretSource
-    /// 1Password reference (`op://Vault/Item/field`) when `source == .onePassword`.
     var onePasswordRef: String
-    /// Exact or wildcard hostnames allowed to receive the real secret (e.g. `api.anthropic.com`).
     var allowedHosts: [String]
-    /// Optional base URL env var pointed at `boobox-proxy` reverse-proxy route (e.g. `ANTHROPIC_BASE_URL`).
     var baseURLVar: String
-    /// Optional upstream path prefix (e.g. `/v1` or `/api/v1`) appended to the proxy base URL.
     var baseURLPathPrefix: String
     var enabled: Bool
 
@@ -483,24 +436,14 @@ struct VaultSecretEntry: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct SecretsNetworkConfig: Codable, Equatable, Sendable {
-    /// Run the host-side `boobox-proxy` sidecar for phantom-token secret injection and egress filtering.
     var proxyEnabled: Bool = true
-    /// Outbound network policy for macOS Sandbox sessions.
     var egressMode: EgressNetworkMode = .full
-    /// Force all outbound traffic through `boobox-proxy` via Seatbelt even in `Full` mode (automatically on for Allowlist/Offline).
     var strictProxyRouting: Bool = false
-    /// Intercept TLS ONLY on hosts bound to an active Vault secret so HTTPS tools (`git`, `npm`, hardcoded SDKs,
-    /// Linux VMs, and macOS Go CLIs when Login Keychain CA is trusted) work with phantom tokens and zero Base-URL hacks.
     var selectiveMITMEnabled: Bool = true
-    /// Set once the user imports or dismisses the first-run Host Credential Import banner.
     var hasCompletedCredentialOnboarding: Bool = false
-    /// Additional allowed hostnames/wildcards when `egressMode == .allowlist` (e.g. `api.stripe.com`, `*.vercel.com`).
     var customAllowedDomains: [String] = []
-    /// Vault secret metadata (real values stay in Host Vault `~/boo_box/vault/` or 1Password, never in config.json).
     var secrets: [VaultSecretEntry] = []
 
-    /// Hosts commonly hit by macOS Go CLIs (`gh`, `fly`, `stripe`, `supabase`) which ignore `SSL_CERT_FILE`
-    /// on Darwin unless `proxy-ca.crt` is trusted in Login Keychain. Always MITM-eligible inside Private Linux VMs!
     static let macOSGoCLIHosts: Set<String> = [
         "api.github.com",
         "api.fly.io",
@@ -596,41 +539,22 @@ struct SecretsNetworkConfig: Codable, Equatable, Sendable {
 }
 
 struct SandboxAccessConfig: Codable, Equatable, Sendable {
-    /// Share host `~/.omp` read-write so `omp` keeps auth, models, MCP servers, and extensions with zero re-setup.
     var shareOMPConfig: Bool = true
-    /// Share host `~/.claude`, `~/.claude.json`, and `~/.config/claude` read-write.
     var shareClaudeConfig: Bool = true
-    /// Share host `~/.codex` and `~/.config/codex` read-write.
     var shareCodexConfig: Bool = true
-    /// Share host `~/.config/opencode`, `~/.local/share/opencode`, and `~/.local/state/opencode` read-write.
     var shareOpenCodeConfig: Bool = true
-    /// Share host `~/.gemini` and `~/.config/gemini` read-write.
     var shareGeminiConfig: Bool = true
-    /// Share installed major agent harness configs (Cursor, Amp, Pi, Aider, Goose, Factory/Droid, Cline, Augment, Codeium, Kimi, Qwen, Vibe) read-write.
     var shareOtherAgentConfigs: Bool = true
-    /// Opt-in: share host `~/.config/gh` read-write for GitHub CLI auth.
     var shareGHConfig: Bool = false
-    /// Shared global sandbox environment (`~/boo_box/env`) writable by both user (`boo install …`) and
-    /// sandboxed agents (`npm i -g`, `bun add -g`, `go install`, `cargo install`, `uv tool install`, `boo install`).
     var persistentSandboxTools: Bool = true
-    /// Directory for the shared global sandbox environment (isolated from host `/opt/homebrew`).
     var sandboxToolsPath: String = "~/boo_box/env"
     var extraConfigPaths: [String] = []
-    /// Extra host directories granted read-only access (and added to PATH when applicable) inside macOS Sandbox sessions.
     var extraReadPaths: [String] = []
-    /// Dynamically inherit safe tool & binary directories from the user's real Mac login `$PATH`
-    /// read-only into macOS Sandboxes (writes remain strictly jailed inside the sandbox).
     var inheritHostPath: Bool = true
-    /// User-defined Deny List: host paths (files, apps, binaries, or folders) kernel-blocked from read,
-    /// existence check, execution, and write inside macOS Sandboxes. Always overrides default & inherited allows.
     var deniedReadPaths: [String] = []
-    /// Opt-in: expose host `~/.gitconfig` read-only for git user name/email/aliases (never `~/.git-credentials`).
-    var allowHostGitConfig: Bool = false
-    /// Opt-in (risk): forward host `SSH_AUTH_SOCK` so sandboxed tools can use loaded ssh-agent keys without reading `~/.ssh`.
+    var allowHostGitConfig: Bool = true
     var allowSSHAgent: Bool = false
-    /// Opt-in (high risk): expose host Docker / OrbStack socket (container bind mounts can escape the filesystem sandbox).
     var allowDockerSocket: Bool = false
-    /// Optional hardening: block outbound connections to host `localhost` / `127.0.0.1` / `::1`.
     var blockLocalNetwork: Bool = false
 
     init(
@@ -647,7 +571,7 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         extraReadPaths: [String] = [],
         inheritHostPath: Bool = true,
         deniedReadPaths: [String] = [],
-        allowHostGitConfig: Bool = false,
+        allowHostGitConfig: Bool = true,
         allowSSHAgent: Bool = false,
         allowDockerSocket: Bool = false,
         blockLocalNetwork: Bool = false
@@ -682,7 +606,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         self.shareGHConfig = try c.decodeIfPresent(Bool.self, forKey: .shareGHConfig) ?? false
         self.persistentSandboxTools = try c.decodeIfPresent(Bool.self, forKey: .persistentSandboxTools) ?? true
         let rawToolsPath = try c.decodeIfPresent(String.self, forKey: .sandboxToolsPath) ?? "~/boo_box/env"
-        // Seamless upgrade from earlier default `~/boo_box/tools` when that folder has no custom installs
         if rawToolsPath == "~/boo_box/tools" {
             let oldPath = (rawToolsPath as NSString).expandingTildeInPath
             let hasCustomBins = ["bin", "npm/bin", "bun/bin", "go/bin", "cargo/bin"].contains { sub in
@@ -697,7 +620,7 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         self.extraReadPaths = try c.decodeIfPresent([String].self, forKey: .extraReadPaths) ?? []
         self.inheritHostPath = try c.decodeIfPresent(Bool.self, forKey: .inheritHostPath) ?? true
         self.deniedReadPaths = try c.decodeIfPresent([String].self, forKey: .deniedReadPaths) ?? []
-        self.allowHostGitConfig = try c.decodeIfPresent(Bool.self, forKey: .allowHostGitConfig) ?? false
+        self.allowHostGitConfig = try c.decodeIfPresent(Bool.self, forKey: .allowHostGitConfig) ?? true
         self.allowSSHAgent = try c.decodeIfPresent(Bool.self, forKey: .allowSSHAgent) ?? false
         self.allowDockerSocket = try c.decodeIfPresent(Bool.self, forKey: .allowDockerSocket) ?? false
         self.blockLocalNetwork = try c.decodeIfPresent(Bool.self, forKey: .blockLocalNetwork) ?? false
@@ -710,15 +633,11 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
     }
 
     struct SharedConfigMapping: Equatable, Sendable {
-        /// Relative path under `$HOME` (e.g. `.omp`, `.config/opencode`).
         let relativePath: String
-        /// Resolved canonical host path (e.g. `/Users/alice/.omp`).
         let hostPath: String
-        /// True if this entry is a single file (uses SBPL `literal`); false if a directory (uses `subpath`).
         let isFile: Bool
     }
 
-    /// Resolves all enabled host CLI config directories/files to mount RW and symlink into sandbox `$HOME`.
     func resolvedSharedConfigMappings(realHome: String) -> [SharedConfigMapping] {
         let fm = FileManager.default
         var out: [SharedConfigMapping] = []
@@ -785,7 +704,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         if shareGHConfig {
             addRel(".config/gh")
         }
-        // Share MCP OAuth token cache (~/.mcp-auth) and Cloudflare Wrangler config so browser sign-ins persist across sandboxes
         addRel(".mcp-auth", createIfMissing: true)
         addRel(".wrangler")
         addRel(".config/.wrangler")
@@ -793,7 +711,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let expanded = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).resolvingSymlinksInPath().path
-            // Safety guard: never allow symlinking/mounting the entire home dir or root
             guard expanded.hasPrefix(realHome + "/") else { continue }
             let rel = String(expanded.dropFirst(realHome.count + 1))
             guard !rel.isEmpty, !seen.contains(expanded) else { continue }
@@ -806,7 +723,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         }
         return out
     }
-    /// Returns a human-readable warning if a custom read path exposes a sensitive host location.
     static func riskWarning(for rawPath: String) -> String? {
         let realHome = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
         let expanded = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).resolvingSymlinksInPath().path
@@ -837,7 +753,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         let isFile: Bool
     }
 
-    /// Expands `~` and resolves symlinks for every user-configured Deny List path.
     func resolvedDeniedPaths() -> [ResolvedDeniedPath] {
         let fm = FileManager.default
         var out: [ResolvedDeniedPath] = []
@@ -856,13 +771,11 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
             seen.insert(key)
             var isDir: ObjCBool = false
             let exists = fm.fileExists(atPath: resolved, isDirectory: &isDir)
-            // If it does not exist yet, treat as subpath (defensive: blocks future creations/dirs too)
             out.append(ResolvedDeniedPath(raw: expanded, resolved: resolved, isFile: exists && !isDir.boolValue))
         }
         return out
     }
 
-    /// True if `candidatePath` equals or sits inside any user-configured Deny List entry.
     func isPathDenied(_ candidatePath: String, denied: [ResolvedDeniedPath]? = nil) -> Bool {
         let list = denied ?? resolvedDeniedPaths()
         guard !list.isEmpty else { return false }
@@ -886,7 +799,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         return false
     }
 
-    /// Warns if a Deny List item would block a critical macOS system path needed to boot `/bin/zsh`.
     static func denyRiskWarning(for rawPath: String) -> String? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -904,8 +816,6 @@ struct SandboxAccessConfig: Codable, Equatable, Sendable {
         return nil
     }
 }
-
-// MARK: - Per-Sandbox Configuration Overrides (persisted per session)
 
 enum SessionSecretAccessMode: String, Codable, CaseIterable, Sendable, Identifiable {
     case inheritGlobal = "inherit"
@@ -948,14 +858,12 @@ enum SandboxCPUPriority: String, Codable, CaseIterable, Sendable, Identifiable {
 }
 
 struct SandboxOverrideConfig: Codable, Equatable, Sendable {
-    // Network & Secrets (macOS Sandbox)
     var egressMode: EgressNetworkMode? = nil
     var extraAllowedDomains: [String] = []
     var blockLocalNetwork: Bool? = nil
     var secretAccessMode: SessionSecretAccessMode = .inheritGlobal
     var allowedSecretIDs: [UUID] = []
 
-    // Environment & Host Access (macOS Sandbox + VM envVars)
     var envVars: [EnvVarEntry] = []
     var useGlobalEnvTools: Bool? = nil
     var extraReadPaths: [String] = []
@@ -963,19 +871,15 @@ struct SandboxOverrideConfig: Codable, Equatable, Sendable {
     var allowSSHAgent: Bool? = nil
     var allowDockerSocket: Bool? = nil
 
-    // macOS Sandbox Resource Limits (strictly per-process hard kernel rlimits + nice)
     var cpuPriority: SandboxCPUPriority = .normal
-    var maxCPUSeconds: Int? = nil      // ulimit -Ht / -St (per-process CPU seconds cap)
-    var maxOpenFiles: Int? = nil       // ulimit -Hn / -Sn
-    var maxFileSizeMB: Int? = nil      // ulimit -Hf / -Sf
-    // Private Linux MicroVM Compute & Isolation Overrides
+    var maxCPUSeconds: Int? = nil
+    var maxOpenFiles: Int? = nil
+    var maxFileSizeMB: Int? = nil
     var vmCPUCount: Int? = nil
     var vmMemoryMB: Int? = nil
     var vmNetworkMode: PrivateVMNetworkMode? = nil
-    /// nil = inherit global; "" = explicitly air-gapped; non-empty = custom VirtioFS host folder
     var vmSharedHostPath: String? = nil
     var vmSharedHostReadOnly: Bool? = nil
-    /// nil = inherit global; "" = explicitly disabled; non-empty = custom Dockerfile/Containerfile path
     var vmDockerfilePath: String? = nil
     var vmDockerfileCopyContext: Bool? = nil
 
@@ -1130,7 +1034,6 @@ struct SandboxOverrideConfig: Codable, Equatable, Sendable {
 }
 
 struct ConnectionAccount: Codable, Equatable, Identifiable, Sendable {
-    /// Preset slug (e.g. `"github"`, `"cloudflare"`, `"vercel"`). Real token lives ONLY in macOS Keychain (`dev.boo-box.connections`).
     var id: String
     var enabled: Bool = true
     var envVar: String
@@ -1153,11 +1056,8 @@ struct ConnectionAccount: Codable, Equatable, Identifiable, Sendable {
 }
 
 struct ConnectionsConfig: Codable, Equatable, Sendable {
-    /// Connected CLI/service accounts whose secret tokens are stored in macOS Keychain (`dev.boo-box.connections`).
     var accounts: [ConnectionAccount] = []
-    /// Explicit MCP target agents (empty = auto-detect installed agents on this Mac).
     var mcpTargetAgents: [String] = []
-    /// Share `~/.mcp-auth` across sandboxes so OAuth MCP browser logins persist.
     var shareMCPAuth: Bool = true
 
     init(
@@ -1230,11 +1130,9 @@ struct BooBoxConfig: Codable, Equatable, Sendable {
         self.packageCache = try c.decodeIfPresent(PackageCacheConfig.self, forKey: .packageCache) ?? PackageCacheConfig()
         self.appearance = try c.decodeIfPresent(AppearanceConfig.self, forKey: .appearance) ?? AppearanceConfig()
     }
-    /// Merges per-sandbox overrides onto this global config snapshot without mutating globals.
     func applying(overrides o: SandboxOverrideConfig) -> BooBoxConfig {
         var copy = self
 
-        // Network & Secrets
         if let mode = o.egressMode {
             copy.secretsNetwork.egressMode = mode
         }
@@ -1256,7 +1154,6 @@ struct BooBoxConfig: Codable, Equatable, Sendable {
             copy.secretsNetwork.secrets = copy.secretsNetwork.secrets.filter { allowed.contains($0.id) }
         }
 
-        // Sandbox Access & Tools
         if let blockLocal = o.blockLocalNetwork {
             copy.sandboxAccess.blockLocalNetwork = blockLocal
         }
@@ -1281,7 +1178,6 @@ struct BooBoxConfig: Codable, Equatable, Sendable {
             copy.sandboxAccess.allowDockerSocket = docker
         }
 
-        // Environment Variables (per-sandbox values win over global keys)
         if !o.envVars.isEmpty {
             var merged = copy.ephemeralSetup.envVars
             for entry in o.envVars {
@@ -1297,7 +1193,6 @@ struct BooBoxConfig: Codable, Equatable, Sendable {
             }
         }
 
-        // Private Linux MicroVM Overrides
         if let cpu = o.vmCPUCount {
             copy.privateVM.cpuCount = cpu
         }
@@ -1326,8 +1221,6 @@ struct BooBoxConfig: Codable, Equatable, Sendable {
         return copy
     }
 }
-
-// MARK: - Ghostty Theme Preview Metadata
 
 struct ThemeRGB: Hashable, Sendable {
     let r: Double
@@ -1363,14 +1256,12 @@ struct GhosttyThemeInfo: Identifiable, Hashable, Sendable {
     let name: String
     let background: ThemeRGB
     let foreground: ThemeRGB
-    let palette: [ThemeRGB] // Representative ANSI accents (1..6)
+    let palette: [ThemeRGB]
 
     var isLight: Bool {
         background.luminance > 0.52
     }
 }
-
-// MARK: - Config Manager
 
 @MainActor
 final class BooBoxConfigManager: ObservableObject {
@@ -1414,9 +1305,7 @@ final class BooBoxConfigManager: ObservableObject {
     @Published private(set) var cacheSizeBytes: Int64 = 0
     @Published private(set) var lastStatusMessage: String?
 
-    /// Hook wired by AppDelegate / SessionStore so appearance & VM changes apply immediately.
     var onConfigChanged: ((_ old: BooBoxConfig, _ new: BooBoxConfig) -> Void)?
-    /// Hook wired by AppDelegate / SessionStore to immediately refresh live sandbox `.boobox-env.sh` files.
     var onSyncLiveEnv: (() -> Void)?
     let rootDirURL: URL
     let configFileURL: URL
@@ -1440,7 +1329,6 @@ final class BooBoxConfigManager: ObservableObject {
         self.suppressAutosave = false
         updateThreadSafeSnapshot(loaded)
 
-        // Ensure config.json & Ghostty overlay exist on disk right away
         if !FileManager.default.fileExists(atPath: configFileURL.path) {
             persistConfigToDisk(loaded)
         }
@@ -1453,7 +1341,6 @@ final class BooBoxConfigManager: ObservableObject {
         refreshCacheSize()
     }
 
-    /// Thread-safe snapshot readable from any thread/queue without crossing MainActor.
     nonisolated static func currentSnapshot() -> BooBoxConfig {
         snapshotLock.lock()
         let copy = latestSnapshot
@@ -1466,8 +1353,6 @@ final class BooBoxConfigManager: ObservableObject {
         Self.latestSnapshot = value
         Self.snapshotLock.unlock()
     }
-
-    // MARK: - Persistence & Reload
 
     func reloadFromDisk() {
         let old = config
@@ -1528,8 +1413,6 @@ final class BooBoxConfigManager: ObservableObject {
         return try? JSONDecoder().decode(BooBoxConfig.self, from: data)
     }
 
-    // MARK: - Ghostty Managed Overlay (.ghostty-override.conf)
-
     @discardableResult
     func writeGhosttyOverlayFile() -> String? {
         var lines: [String] = [
@@ -1558,8 +1441,6 @@ final class BooBoxConfigManager: ObservableObject {
             return nil
         }
     }
-
-    // MARK: - Shared Package Cache Helpers
 
     func ensureCacheDirectories() {
         let base = config.packageCache.resolvedCacheURL()
@@ -1619,8 +1500,6 @@ final class BooBoxConfigManager: ObservableObject {
         }
         return total
     }
-
-    // MARK: - Ghostty Built-In Theme Scanner
 
     private func loadAvailableThemesAsync() {
         let themesDir = Self.resolveGhosttyThemesDirectory()

@@ -75,7 +75,6 @@ url_encode() {
     printf '%s' "$out"
 }
 
-# Route global sandbox environment & setup subcommands
 case "${1:-}" in
     install|run|tools|ls|list|env)
         APP_PATH="$(resolve_app)"
@@ -98,7 +97,7 @@ case "${1:-}" in
         ;;
 esac
 NO_ENV=0
-CLONE_MODE=""   # "" = follow config.json (default overlay), "overlay", "full", or "slim"
+CLONE_MODE=""
 SCRATCH=0
 TARGET=""
 
@@ -159,7 +158,6 @@ if [ "$SCRATCH" -eq 1 ]; then
     exit 0
 fi
 
-# If invoked bare (`boo`) inside a project directory (not ~, /, /Users, or ~/boo_box), default to $PWD
 if [ -z "$TARGET" ]; then
     REAL_PWD="$(pwd -P)"
     REAL_HOME="$(cd "$HOME" && pwd -P)"
@@ -180,7 +178,6 @@ fi
 ABS_DIR="$(cd "$TARGET" && pwd -P)"
 PROJ_NAME="$(basename "$ABS_DIR")"
 
-# Determine effective workspace mode: default "overlay" (~20 ms O(1)) unless user opted into APFS clone
 USE_OVERLAY=1
 if [ "$CLONE_MODE" = "full" ] || [ "$CLONE_MODE" = "slim" ]; then
     USE_OVERLAY=0
@@ -206,7 +203,6 @@ if [ "$USE_OVERLAY" -eq 1 ]; then
     exit 0
 fi
 
-# APFS Clone mode: pop from warm pool + Git/lockfile delta-sync (<1 ms Unix socket handoff)
 SESS_UUID="$(/usr/bin/uuidgen)"
 SHORT_ID="s-$(printf '%s' "${SESS_UUID:0:8}" | tr '[:upper:]' '[:lower:]')"
 SESS_DIR="$HOME/boo_box/sessions/$SHORT_ID"
@@ -247,7 +243,6 @@ cleanup_cancelled_clone() {
     if [ -n "$CLONE_PID" ]; then
         kill -TERM "$CLONE_PID" 2>/dev/null || true
     fi
-    # Detach reaping so your terminal prompt returns immediately even if macOS XNU is mid-clonefile(2)
     TRASH_DST="$HOME/boo_box/.trash-cancel-${SHORT_ID}-$$"
     nohup /bin/sh -c '
         pid="$1"; src="$2"; dst="$3"
@@ -276,7 +271,6 @@ trap - INT TERM
 if [ "$RC" -eq 0 ]; then
     exit 0
 elif [ "$RC" -eq 10 ]; then
-    # Cloned cleanly, app was not running yet -> cold launch boo_box.app
     if [ "$NO_ENV" -eq 1 ]; then
         open -a "$APP_PATH" --args --ready-session "$SESS_UUID" --name "$PROJ_NAME" --template "$TMPL_DIR" --no-env
     else

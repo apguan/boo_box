@@ -1,21 +1,10 @@
 import Darwin
 import Foundation
 
-// boobox-attach: Tiny PTY-to-Unix-socket bridge spawned by libghostty
-// (`ghostty_surface_config_s.command`) for every sandboxed microVM pane.
-//
-// Wire protocol matches guest/sbox-init.c:
-//   Handshake line: "COLS=<u16> ROWS=<u16> TERM=<str> CWD=<str>\n"
-//   Framed messages: [type: u8][len: u32 BE][payload]
-//     0x01 DATA   - raw terminal bytes
-//     0x02 RESIZE - [rows: u16 BE][cols: u16 BE]
-//     0x03 EXIT   - [exit_code: u8]
-
 private let MSG_DATA: UInt8 = 0x01
 private let MSG_RESIZE: UInt8 = 0x02
 private let MSG_EXIT: UInt8 = 0x03
 
-// Self-pipe for async-signal-safe SIGWINCH delivery into poll()
 nonisolated(unsafe) private var winchWriteFD: Int32 = -1
 
 private func handleSigWinch(_ sig: Int32) {
@@ -140,7 +129,6 @@ let sockPath = CommandLine.arguments[1]
 let cwd = CommandLine.arguments.count >= 3 ? CommandLine.arguments[2] : "/root"
 let term = ProcessInfo.processInfo.environment["TERM"] ?? "xterm-ghostty"
 
-// Connect to the host VM multiplexer socket
 let sockFD = connectUnixSocket(path: sockPath)
 guard sockFD >= 0 else {
     let msg = "\r\n\u{1B}[31m[boo_box] Failed to connect to sandbox VM.\u{1B}[0m\r\n"
@@ -148,7 +136,6 @@ guard sockFD >= 0 else {
     exit(1)
 }
 
-// Configure local PTY in raw mode and restore on exit
 var origTermios = termios()
 let isTTY = isatty(STDIN_FILENO) != 0
 if isTTY, tcgetattr(STDIN_FILENO, &origTermios) == 0 {
@@ -164,7 +151,6 @@ defer {
     close(sockFD)
 }
 
-// Setup SIGWINCH self-pipe
 var winchPipe: [Int32] = [-1, -1]
 if pipe(&winchPipe) == 0 {
     _ = fcntl(winchPipe[0], F_SETFL, O_NONBLOCK)
@@ -174,7 +160,6 @@ if pipe(&winchPipe) == 0 {
 }
 signal(SIGPIPE, SIG_IGN)
 
-// Send handshake
 let (initRows, initCols) = currentWindowSize()
 let safeTerm = term.replacingOccurrences(of: " ", with: "_")
 let safeCwd = cwd.replacingOccurrences(of: " ", with: "_")
@@ -200,7 +185,6 @@ while running {
         break
     }
 
-    // 1. SIGWINCH -> send resize frame
     if pfds[2].revents & Int16(POLLIN) != 0 {
         var drain = [UInt8](repeating: 0, count: 64)
         while Darwin.read(winchPipe[0], &drain, drain.count) > 0 {}
@@ -210,7 +194,6 @@ while running {
         }
     }
 
-    // 2. Local stdin -> guest VM (stop polling stdin on EOF without cutting guest stdout)
     if pfds[0].fd >= 0 && pfds[0].revents & Int16(POLLIN) != 0 {
         let n = Darwin.read(STDIN_FILENO, &ioBuf, ioBuf.count)
         if n > 0 {
@@ -228,7 +211,6 @@ while running {
         pfds[0].fd = -1
         pfds[0].events = 0
     }
-    // 3. Guest VM -> local stdout
     if pfds[1].revents & Int16(POLLIN) != 0 {
         var hdr = [UInt8](repeating: 0, count: 5)
         let hn = hdr.withUnsafeMutableBytes { readAll(sockFD, $0.baseAddress!, 5) }

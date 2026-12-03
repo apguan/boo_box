@@ -1,25 +1,6 @@
 import Darwin
 import Foundation
 
-/// High-speed parallel APFS copy-on-write project cloner + warm-pool delta sync (`boobox-clone`).
-///
-/// Usage:
-///   boobox-clone <srcDir> <dstDir>
-///     [--no-env]
-///     [--include-ignored]
-///     [--quiet]
-///     [--write-meta <metaFile>]
-///     [--warm-pop <warmDir> --warm-meta <warmMetaFile>]
-///     [--delta-in-place <metaFile>]
-///     [--preserve-source-dir <canonicalSourceDir>]
-///
-/// Cold run (Git repo): uses `git ls-files --cached --others --exclude-standard`
-/// + shallow `.env*` / `.worktreeinclude` discovery + 8-thread native `clonefile(2)`
-/// with zero extra SSD blocks, and writes a sidecar fingerprint (`--write-meta`).
-///
-/// Repeat run (`--warm-pop`): atomically claims a pre-warmed APFS clone via `rename(2)` (<1 ms)
-/// and applies an exact Git + `.env*` delta sync (~20-500 ms even on 70k-file monorepos).
-
 private let heavyDirNames: Set<String> = [
     "node_modules", ".next", ".turbo", ".wrangler", ".cache",
     ".venv", "venv", "target", ".build", "__pycache__", ".svelte-kit", ".nuxt",
@@ -124,7 +105,6 @@ private func runGitLsFiles(in srcDir: String) -> [String]? {
 }
 
 private func gitHeadCommit(in srcDir: String) -> String {
-    // Fast path: resolve `.git/HEAD` (+ loose ref) directly in Swift (~0.05 ms, zero subprocess fork)
     let gitDir = srcDir + "/.git"
     var st = stat()
     if lstat(gitDir, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR,
@@ -148,8 +128,6 @@ private func gitHeadCommit(in srcDir: String) -> String {
     return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
-/// Parses `git status --porcelain=v1 -z --no-renames` into sorted unique relative paths.
-/// Trailing `/` is preserved on untracked directories so delta-sync knows to mirror the folder.
 private func gitStatusDirtyPaths(in srcDir: String) -> [String]? {
     let (status, data) = runGit(["status", "--porcelain=v1", "-z", "--no-renames"], in: srcDir)
     guard status == 0 else { return nil }
@@ -166,7 +144,6 @@ private func gitStatusDirtyPaths(in srcDir: String) -> [String]? {
         if !path.isEmpty {
             paths.insert(path)
         }
-        // Defensively consume the second NUL-delimited path if git ever reports R or C
         if statusChars.contains("R") || statusChars.contains("C") {
             if idx < tokens.count {
                 let orig = tokens[idx]
@@ -196,12 +173,10 @@ private func gitCheckIgnored(paths: [String], in srcDir: String) -> Set<String> 
         payload.append(0)
     }
     let (status, data) = runGit(["check-ignore", "-z", "--stdin"], in: srcDir, stdinData: payload)
-    // git check-ignore exits 0 if at least one path is ignored, 1 if none are ignored
     guard status == 0 else { return [] }
     return Set(splitNulUTF8(data))
 }
 
-/// Fast stat signature of `.git` metadata so we only re-clone `.git` when branch/HEAD/index/refs actually changed.
 private func computeGitStatSignature(in srcDir: String) -> String {
     let gitPath = srcDir + "/.git"
     var st = stat()
@@ -245,7 +220,6 @@ private func computeGitStatSignature(in srcDir: String) -> String {
     return parts.joined(separator: "|")
 }
 
-/// Fast `d_type`-aware `opendir`/`readdir` helper — avoids `lstat()` on regular non-dot files.
 private func listDirEntries(at absDir: String) -> [(name: String, dType: UInt8)] {
     guard let dir = opendir(absDir) else { return [] }
     defer { closedir(dir) }
@@ -265,9 +239,6 @@ private func listDirEntries(at absDir: String) -> [(name: String, dType: UInt8)]
     return entries
 }
 
-/// Discovers `.worktreeinclude` paths AND all non-heavy dotfiles / dotfolders
-/// (e.g. `.env*`, `.opencode/`, `.zed/`, `.claude/`, `.omp/`, `.vscode/`, `.ori/`, `.codegraph`, `.dev.vars`)
-/// using zero-stat `readdir` (`d_type`) so devex matches the real repo with ~15ms scan overhead.
 private func discoverExtraLocalFilesWithSig(in srcDir: String, excludeEnv: Bool) -> [String: String] {
     var found: [String: String] = [:]
 
@@ -311,7 +282,6 @@ private func discoverExtraLocalFilesWithSig(in srcDir: String, excludeEnv: Bool)
         }
     }
 
-    // 1. Honor `.worktreeinclude` entries if present
     let wtiPath = srcDir + "/.worktreeinclude"
     if let content = try? String(contentsOfFile: wtiPath, encoding: .utf8) {
         for rawLine in content.split(separator: "\n", omittingEmptySubsequences: true) {
@@ -331,7 +301,6 @@ private func discoverExtraLocalFilesWithSig(in srcDir: String, excludeEnv: Bool)
         }
     }
 
-    // 2. Scan root & nested (depth <= 2) dotfiles/dotfolders using zero-stat `d_type`
     func scan(relDir: String, depth: Int) {
         let absDir = relDir.isEmpty ? srcDir : (srcDir + "/" + relDir)
         for (name, dType) in listDirEntries(at: absDir) {
@@ -340,7 +309,6 @@ private func discoverExtraLocalFilesWithSig(in srcDir: String, excludeEnv: Bool)
             let rel = relDir.isEmpty ? name : (relDir + "/" + name)
 
             if !isDot {
-                // Zero lstat() calls on non-dot files! Only recurse into non-dot subdirs up to depth 2
                 if depth < 2 {
                     if dType == UInt8(DT_DIR) {
                         scan(relDir: rel, depth: depth + 1)
@@ -384,7 +352,6 @@ private func discoverExtraLocalFilesWithSig(in srcDir: String, excludeEnv: Bool)
     return found
 }
 
-/// Walks a directory subtree, returning relative file paths (skipping heavy dirs & `.git`).
 private func walkDirectoryFiles(in srcDir: String, excludeEnv: Bool, skipHeavy: Bool) -> [String] {
     let fm = FileManager.default
     var files: [String] = []
@@ -439,8 +406,6 @@ private func cloneSinglePath(src: String, dst: String) {
     }
 }
 
-/// Moves a directory/path into `trashRoot/.trash-<uuid>` in ~0.05 ms and deletes it asynchronously
-/// so callers never block waiting for `rm -rf` on large `.git` directories.
 private func moveToTrashAsync(_ path: String, trashRoot: String) {
     var st = stat()
     guard lstat(path, &st) == 0 else { return }
@@ -467,7 +432,6 @@ private func removeDstPath(_ dstPath: String, rootDst: String, trashRoot: String
     } else {
         unlink(dstPath)
     }
-    // Prune now-empty parent directories up to (but never including) rootDst
     var parent = (dstPath as NSString).deletingLastPathComponent
     while parent.count > rootDst.count && parent.hasPrefix(rootDst + "/") {
         if rmdir(parent) != 0 { break }
@@ -517,7 +481,6 @@ private func syncSingleRelativePath(
         }
         cloneSinglePath(src: srcPath, dst: dstPath)
     } else if ftype == S_IFDIR {
-        // Untracked folder (e.g. `?? newdir/`) — mirror cleanly while skipping heavy/secret files
         removeDstPath(dstPath, rootDst: dstDir, trashRoot: trashRoot)
         mkdirP(dstPath)
         let subFiles = walkDirectoryFiles(in: srcPath, excludeEnv: excludeEnv, skipHeavy: true)
@@ -533,7 +496,6 @@ private func syncSingleRelativePath(
         for sf in subFiles {
             cloneSinglePath(src: srcPath + "/" + sf, dst: dstPath + "/" + sf)
         }
-        // Preserve nested submodule `.git` if present
         var subGitSt = stat()
         if lstat(srcPath + "/.git", &subGitSt) == 0 {
             cloneSinglePath(src: srcPath + "/.git", dst: dstPath + "/.git")
@@ -556,9 +518,6 @@ private func writeMeta(_ meta: CloneMeta, to path: String) {
     }
 }
 
-/// Strips secret `.env*` files from an already-cloned directory tree using zero-stat `d_type` traversal,
-/// skipping `.git` and `heavyDirNames` (`node_modules`, `.next`, `target`, etc.) so huge dependency trees
-/// are never walked in userspace.
 private func stripSecretEnvFiles(in dir: String) {
     for (name, dType) in listDirEntries(at: dir) {
         if name == ".git" || heavyDirNames.contains(name) { continue }
@@ -582,9 +541,6 @@ private func stripSecretEnvFiles(in dir: String) {
     }
 }
 
-/// Clones an entire directory/file via native APFS `clonefile(2)` in a single kernel call even when
-/// `excludeEnv` is true (stripping any `.env*` files in `dst` afterward while skipping `heavyDirNames`),
-/// falling back to recursive entry-by-entry cloning only if a subtree contains unsupported nodes (e.g. sockets/FIFOs).
 private func cloneSubtreeAPFS(src: String, dst: String, excludeEnv: Bool) {
     let baseName = (src as NSString).lastPathComponent
     let isHeavyOrGit = (baseName == ".git") || heavyDirNames.contains(baseName)
@@ -635,9 +591,6 @@ private let dependencyLockFiles: Set<String> = [
     "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
 ]
 
-/// Applies an exact Git + dotfile + lockfile delta from `srcDir` onto an existing cloned tree at `dstDir`
-/// whose baseline state is described by `oldMeta`.
-/// Returns `(syncedCount, updatedMeta)` on success, or `nil` if a full clone is required.
 private func applyDeltaSync(
     from srcDir: String,
     into dstDir: String,
@@ -674,7 +627,6 @@ private func applyDeltaSync(
     let newGitSig = gitSigBox.value
     guard let currentDirty = dirtyBox.value else { return nil }
 
-    // 1. Committed changes if HEAD moved
     let committedDiff: [String]
     if oldMeta.headCommit != newHead {
         guard let diff = gitCommittedDiffPaths(in: srcDir, from: oldMeta.headCommit, to: newHead) else {
@@ -685,7 +637,6 @@ private func applyDeltaSync(
         committedDiff = []
     }
 
-    // 2. Env / .worktreeinclude files that were added, removed, or modified
     var changedEnvPaths = Set<String>()
     for (k, v) in newEnvFiles where oldMeta.envFiles[k] != v {
         changedEnvPaths.insert(k)
@@ -697,7 +648,6 @@ private func applyDeltaSync(
     let currentDirtySet = Set(currentDirty)
     let committedDiffSet = Set(committedDiff)
 
-    // 3. Detect files that were dirty/untracked at T0 and newly added to .gitignore at T1
     var wasDirtyNowClean: [String] = []
     for oldPath in oldMeta.dirtyFiles {
         if !currentDirtySet.contains(oldPath) && !committedDiffSet.contains(oldPath) && newEnvFiles[oldPath] == nil {
@@ -710,7 +660,6 @@ private func applyDeltaSync(
     }
     let newlyIgnored = gitCheckIgnored(paths: wasDirtyNowClean, in: srcDir)
 
-    // 4. Exact union of every path that can possibly differ between dstDir and srcDir
     var dirtyUnion = Set<String>()
     dirtyUnion.formUnion(oldMeta.dirtyFiles)
     dirtyUnion.formUnion(currentDirty)
@@ -732,7 +681,6 @@ private func applyDeltaSync(
     } else {
         let workerCount = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
         let chunkSize = max(1, (syncList.count + workerCount - 1) / workerCount)
-        // Pre-create parent directories sequentially to avoid mkdir races across threads
         var parents = Set<String>()
         for rel in syncList {
             let clean = rel.hasSuffix("/") ? String(rel.dropLast()) : rel
@@ -760,7 +708,6 @@ private func applyDeltaSync(
         }
     }
 
-    // 5. Refresh `.git` only when its stat signature changed (0 ms when unchanged!)
     var gitChanged = false
     if newGitSig != oldMeta.gitStatSig {
         gitChanged = true
@@ -768,8 +715,6 @@ private func applyDeltaSync(
         cloneSinglePath(src: srcDir + "/.git", dst: dstDir + "/.git")
     }
 
-    // 6. In full-clone mode (`includeIgnored == true`), if a root JS/Bun lockfile changed since
-    //    the warm clone was built, refresh `node_modules` via APFS clonefile so deps stay exact.
     var depsRefreshed = false
     if includeIgnored && dirtyUnion.contains(where: { dependencyLockFiles.contains($0) }) {
         let srcNM = srcDir + "/node_modules"
@@ -797,8 +742,6 @@ private func applyDeltaSync(
 private func printErr(_ msg: String) {
     FileHandle.standardError.write(Data((msg + "\n").utf8))
 }
-
-// MARK: - Main
 
 let args = Array(CommandLine.arguments.dropFirst())
 var positional: [String] = []
@@ -856,7 +799,6 @@ private func readGeneralCloneConfig(at path: String) -> (excludeEnv: Bool, skipH
     return (exEnv, skipHeavy)
 }
 
-// Fast IPC-only send mode: `boobox-clone --ipc-send <sockPath> <jsonPayload>`
 if args.count == 3 && args[0] == "--ipc-send" {
     let ok = sendIPCMessage(socketPath: args[1], payload: Data(args[2].utf8))
     exit(ok ? 0 : 1)
@@ -865,7 +807,7 @@ if args.count == 3 && args[0] == "--ipc-send" {
 var excludeEnv = false
 var explicitNoEnv = false
 var includeIgnored = false
-var explicitCloneMode: Bool? = nil // true = full, false = slim
+var explicitCloneMode: Bool? = nil
 var configPath: String? = nil
 var quiet = false
 var writeMetaPath: String? = nil
@@ -984,7 +926,6 @@ private func finishAndNotifyIfRequested() -> Never {
             if sendIPCMessage(socketPath: sock, payload: data) {
                 exit(0)
             }
-            // Cloned cleanly, but live app socket not listening -> caller falls back to `open -a`
             exit(10)
         }
     }
@@ -1009,7 +950,6 @@ guard lstat(srcDir, &srcStat) == 0, (srcStat.st_mode & S_IFMT) == S_IFDIR else {
 var gitStat = stat()
 let hasGitDir = lstat(srcDir + "/.git", &gitStat) == 0
 
-// MARK: Mode 1 — In-place Delta Sync (used to refresh ~/boo_box/templates/<proj> in ~0.9s)
 if let deltaMetaPath = deltaInPlaceMetaPath {
     guard hasGitDir,
           let oldMeta = readMeta(at: deltaMetaPath),
@@ -1043,7 +983,6 @@ if let deltaMetaPath = deltaInPlaceMetaPath {
     exit(3)
 }
 
-// MARK: Mode 2 — Lock-Free Atomic Warm-Pool Pop + Git Delta Sync (~0.9s even with full node_modules!)
 if let warmDir = warmPopDir, let warmMetaFile = warmMetaPath, hasGitDir {
     if let warmMeta = readMeta(at: warmMetaFile),
        warmMeta.version == 1,
@@ -1057,7 +996,6 @@ if let warmDir = warmPopDir, let warmMetaFile = warmMetaPath, hasGitDir {
             _ = rmdir(dstDir)
         }
 
-        // POSIX-atomic claim on the same APFS volume: only ONE winner if `boo .` and `⌘T` race!
         if rename(warmDir, dstDir) == 0 {
             unlink(warmMetaFile)
             if let (syncedCount, updatedMeta) = applyDeltaSync(
@@ -1085,7 +1023,6 @@ if let warmDir = warmPopDir, let warmMetaFile = warmMetaPath, hasGitDir {
     }
 }
 
-// MARK: Mode 3 — APFS Copy-On-Write Cold Clone (full subtree clonefile(2) by default, or slim Git-aware clone)
 let fm = FileManager.default
 try? fm.createDirectory(atPath: dstDir, withIntermediateDirectories: true)
 
@@ -1109,8 +1046,6 @@ if shouldCaptureMeta {
 }
 
 if includeIgnored {
-    // Full zero-copy APFS clone: brings over ALL files (node_modules, build caches, dotfiles, .git)
-    // using direct kernel directory clonefile(2) per top-level entry (0 extra SSD data bytes!).
     let topEntries = listDirEntries(at: srcDir).filter { name, dType in
         if name == ".DS_Store" { return false }
         if excludeEnv && isSecretEnvFile(name) { return false }
@@ -1151,7 +1086,6 @@ if includeIgnored {
         print(String(format: "Cloned full workspace (%d top-level entries, 0 extra SSD bytes) in %.2fs", topEntries.count, elapsed))
     }
 } else {
-    // Slim Git-aware clone (when `--slim` / `skipHeavyDirsWhenCloning = true`)
     var fileList: [String]
     var envFilesMap: [String: String] = [:]
     if hasGitDir, let tracked = runGitLsFiles(in: srcDir) {

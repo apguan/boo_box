@@ -135,8 +135,6 @@ extension NSEvent {
 }
 
 extension String {
-    /// Filters out lone C0 control chars and macOS PUA function-key scalars
-    /// that libghostty encodes from keycode instead of text.
     var ghosttyKeyEventText: String? {
         guard !isEmpty else { return nil }
         if count == 1, let scalar = unicodeScalars.first {

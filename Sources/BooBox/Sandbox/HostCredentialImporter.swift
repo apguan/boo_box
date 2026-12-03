@@ -11,13 +11,9 @@ struct DiscoveredHostCredential: Identifiable, Equatable, Sendable {
     let maskedPreview: String
     let alreadyInVault: Bool
     let usesGoCLIOnMac: Bool
-    /// Real secret value kept strictly in host memory for import into `~/boo_box/vault/secrets.json`.
     let rawValue: String
 }
 
-/// Scans existing developer credentials on the host Mac (shell profile env vars, `gh`, `~/.npmrc`,
-/// Vercel, Fly.io, Stripe, Cloudflare, and legacy Connections Vault) so first-time setup can import
-/// everything into the Seatbelt-denied Host Vault sidecar in 1 click — with zero manual copy-paste.
 final class HostCredentialImporter: @unchecked Sendable {
     static let shared = HostCredentialImporter()
 
@@ -51,8 +47,6 @@ final class HostCredentialImporter: @unchecked Sendable {
 
     private init() {}
 
-    /// Read-only scan of the host Mac's existing shell env and developer CLI logins.
-    /// Safe to run on a background thread; never mutates any host files.
     func scanHostCredentials() -> [DiscoveredHostCredential] {
         let existingSecrets = BooBoxConfigManager.currentSnapshot().secretsNetwork.secrets
         let existingEnvVars = Set(
@@ -69,13 +63,11 @@ final class HostCredentialImporter: @unchecked Sendable {
             var foundValue: String? = nil
             var foundSource: String = ""
 
-            // 1. Existing CLI auth stores (highest fidelity for GitHub, npm, Vercel, Fly, Stripe, Cloudflare)
             if let (cliVal, cliSrc) = readHostCLICredential(for: spec.envVar) {
                 foundValue = cliVal
                 foundSource = cliSrc
             }
 
-            // 2. Host process + login shell environment
             if foundValue == nil {
                 for key in [spec.envVar] + spec.altEnvVars {
                     if let v = shellEnv[key], Self.looksLikeRealSecret(v) {
@@ -86,7 +78,6 @@ final class HostCredentialImporter: @unchecked Sendable {
                 }
             }
 
-            // 3. Direct shell rc export lines (~/.zshrc, ~/.zprofile, ~/.zshenv, ~/.bash_profile)
             if foundValue == nil {
                 for key in [spec.envVar] + spec.altEnvVars {
                     if let (v, fileName) = rcExports[key], Self.looksLikeRealSecret(v) {
@@ -97,7 +88,6 @@ final class HostCredentialImporter: @unchecked Sendable {
                 }
             }
 
-            // 4. Existing Connections Vault token (promote plaintext Connections token → Phantom Sidecar Vault!)
             if foundValue == nil, let connID = Self.connectionID(for: spec.envVar),
                let v = ConnectionsManager.shared.readToken(for: connID), Self.looksLikeRealSecret(v) {
                 foundValue = v
@@ -127,8 +117,6 @@ final class HostCredentialImporter: @unchecked Sendable {
         return discovered
     }
 
-    /// Imports selected host credentials into the Seatbelt-denied Host Vault (`~/boo_box/vault/secrets.json`),
-    /// updates `BooBoxConfigManager`, wires `~/.gitconfig` when GitHub is imported, and syncs live to `boobox-proxy`.
     @MainActor
     @discardableResult
     func importCredentials(_ items: [DiscoveredHostCredential]) -> Int {
@@ -187,8 +175,6 @@ final class HostCredentialImporter: @unchecked Sendable {
 
         return importedCount
     }
-
-    // MARK: - Host Source Readers
 
     private func readHostCLICredential(for envVar: String) -> (String, String)? {
         let home = NSHomeDirectory()
@@ -284,8 +270,6 @@ final class HostCredentialImporter: @unchecked Sendable {
 
     private func collectHostShellEnvironment() -> [String: String] {
         var merged = ProcessInfo.processInfo.environment
-        // Run a quick login-shell env probe so exports in ~/.zprofile / ~/.zshenv / ~/.zshrc are captured
-        // even when boo_box.app was launched from Finder/Dock (which has a minimal GUI environment).
         if let raw = runQuickCaptureData("/bin/zsh", ["-lc", "env -0"], timeout: 2.0) {
             for entry in raw.split(separator: 0) {
                 guard let str = String(data: Data(entry), encoding: .utf8),
@@ -319,12 +303,10 @@ final class HostCredentialImporter: @unchecked Sendable {
                 let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
                 guard interesting.contains(key), found[key] == nil else { continue }
                 var val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                // Strip trailing inline comment outside quotes
                 if !val.hasPrefix("\"") && !val.hasPrefix("'"), let hash = val.firstIndex(of: "#") {
                     val = String(val[..<hash]).trimmingCharacters(in: .whitespaces)
                 }
                 val = val.trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                // Skip shell expansions like $(...) or $OTHER_VAR
                 guard !val.contains("$("), !val.contains("`"), !val.hasPrefix("$") else { continue }
                 if Self.looksLikeRealSecret(val) {
                     found[key] = (val, file)

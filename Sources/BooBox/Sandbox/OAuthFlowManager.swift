@@ -5,13 +5,9 @@ import Foundation
 import Security
 import SQLite3
 
-// MARK: - OAuth Provider Catalog
-
 struct OAuthServicePreset: Identifiable, Sendable {
     enum Kind: Sendable, Equatable {
-        /// Standard MCP OAuth 2.1 + S256 PKCE + RFC 7591 Dynamic Client Registration (1-click browser login).
         case mcpOAuthDCR(mcpURL: String, defaultScope: String? = nil)
-        /// GitHub: instant host `gh` OAuth import if logged in, otherwise launches `gh auth login --web` browser OAuth.
         case githubOAuth
     }
 
@@ -20,9 +16,7 @@ struct OAuthServicePreset: Identifiable, Sendable {
     let subtitle: String
     let symbol: String
     let kind: Kind
-    /// Optional local CLI token preset ID to also import if present (e.g. "vercel", "github").
     let linkedCLIConnectionID: String?
-    /// MCP server slug written into OMP/OpenCode/Claude/Codex/Gemini configs.
     let mcpID: String?
 }
 
@@ -77,8 +71,6 @@ struct OAuthProgressEvent: Sendable {
     let deviceCode: String?
 }
 
-// MARK: - Native OAuth 2.1 + PKCE + DCR Engine
-
 final class OAuthFlowManager: @unchecked Sendable {
     static let shared = OAuthFlowManager()
     static let keychainService = "dev.boo-box.oauth"
@@ -91,7 +83,6 @@ final class OAuthFlowManager: @unchecked Sendable {
 
     private init() {}
 
-    /// Curated 1-click OAuth catalog — every entry verified live for real browser OAuth!
     static let oauthServices: [OAuthServicePreset] = [
         OAuthServicePreset(
             id: "github",
@@ -167,8 +158,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         ),
     ]
 
-    // MARK: - Keychain Storage (dev.boo-box.oauth)
-
     private static let oauthVaultLock = NSLock()
 
     private var oauthVaultDirURL: URL {
@@ -219,7 +208,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         try? writeOAuthVaultLocked(map)
     }
 
-    /// Returns true if the service has a live OAuth token in boo_box Keychain, OMP `agent.db`, or OpenCode `mcp-auth.json`.
     func isOAuthConnected(_ preset: OAuthServicePreset) -> Bool {
         switch preset.kind {
         case .githubOAuth:
@@ -256,8 +244,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - 1-Click Browser OAuth 2.1 + PKCE + RFC 7591 DCR
-
     func connectService(
         _ preset: OAuthServicePreset,
         targetAgents: [MCPAgentTarget],
@@ -291,8 +277,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - MCP OAuth 2.1 Implementation
-
     private struct OAuthMetadata {
         let authorizationEndpoint: String
         let tokenEndpoint: String
@@ -317,7 +301,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         let meta = try discoverOAuthMetadata(mcpURL: mcpURL)
         try checkCancelled()
 
-        // 1. Bind ephemeral loopback callback server on 127.0.0.1:0
         let (listenFD, port) = try openLoopbackListener()
         lock.lock()
         activeListenFD = listenFD
@@ -333,7 +316,6 @@ final class OAuthFlowManager: @unchecked Sendable {
 
         let redirectURI = "http://127.0.0.1:\(port)/callback"
 
-        // 2. Dynamic Client Registration (RFC 7591)
         onProgress(OAuthProgressEvent(message: "Registering native OAuth client…", deviceCode: nil))
         let (clientID, clientSecret) = try registerDynamicClient(
             registrationEndpoint: meta.registrationEndpoint,
@@ -341,7 +323,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         )
         try checkCancelled()
 
-        // 3. PKCE S256 verifier + challenge + state
         let codeVerifier = randomBase64URL(byteCount: 32)
         let challengeDigest = SHA256.hash(data: Data(codeVerifier.utf8))
         let codeChallenge = base64URLEncode(Data(challengeDigest))
@@ -367,13 +348,11 @@ final class OAuthFlowManager: @unchecked Sendable {
             throw OAuthFlowError.discoveryFailed("Could not assemble authorization URL")
         }
 
-        // 4. Open browser directly to OAuth consent screen
         onProgress(OAuthProgressEvent(message: "Approve \(preset.name) in your browser…", deviceCode: nil))
         DispatchQueue.main.async {
             NSWorkspace.shared.open(authURL)
         }
 
-        // 5. Wait for loopback callback (timeout 180s)
         let code = try waitForOAuthCallback(
             listenFD: listenFD,
             expectedState: state,
@@ -382,7 +361,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         )
         try checkCancelled()
 
-        // 6. Exchange authorization code for access + refresh tokens
         onProgress(OAuthProgressEvent(message: "Saving \(preset.name) credentials to Host Vault…", deviceCode: nil))
         let tokenResp = try exchangeCodeForToken(
             tokenEndpoint: meta.tokenEndpoint,
@@ -411,7 +389,6 @@ final class OAuthFlowManager: @unchecked Sendable {
 
         try saveTokenRecord(record)
 
-        // 7. Write live OAuth credentials directly into OMP & OpenCode native stores + install MCP config into selected agents
         writeOMPOAuthCredential(record: record)
         writeOpenCodeOAuthCredential(record: record)
 
@@ -422,7 +399,6 @@ final class OAuthFlowManager: @unchecked Sendable {
             }
         }
 
-        // Bonus: if this service also has a local host CLI login (e.g. Vercel), import it silently so CLI commands work too
         if let cliID = preset.linkedCLIConnectionID,
            !ConnectionsManager.shared.hasToken(for: cliID) {
             if let imported = try? ConnectionsManager.shared.importFromHostCLI(connectionID: cliID) {
@@ -443,8 +419,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         return "Connected \(preset.name) via browser OAuth — synced to \(agentNames)."
     }
 
-    // MARK: - GitHub 1-Click OAuth (Instant Host Import or Live Browser Device OAuth)
-
     private func connectGitHub(
         targetAgents: [MCPAgentTarget],
         onProgress: @escaping @Sendable (OAuthProgressEvent) -> Void
@@ -463,7 +437,6 @@ final class OAuthFlowManager: @unchecked Sendable {
 
         let mgr = ConnectionsManager.shared
 
-        // Fast path: already signed in with host `gh` CLI -> instant 1-click OAuth import!
         if let imported = try? mgr.importFromHostCLI(connectionID: "github") {
             try mgr.saveToken(imported.token, for: "github")
             _ = mgr.configureHostGitForGitHub(token: imported.token)
@@ -471,7 +444,6 @@ final class OAuthFlowManager: @unchecked Sendable {
             return "Connected GitHub\(who) via host OAuth — wired git push & gh CLI across sandboxes."
         }
 
-        // Browser OAuth path: launch `gh auth login --web` via PTY, copy 8-char device code, open browser, wait for approval!
         guard let ghBin = findExecutable("gh") else {
             throw OAuthFlowError.githubAuthFailed("GitHub CLI (`gh`) not found. Install with `brew install gh` or expand Advanced to paste a token.")
         }
@@ -517,7 +489,6 @@ final class OAuthFlowManager: @unchecked Sendable {
                     let chunk = String(decoding: buf[0..<n], as: UTF8.self)
                     accumulated += chunk
 
-                    // Extract 8-char device code (e.g. ABCD-1234)
                     if detectedCode == nil,
                        let range = accumulated.range(of: #"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b"#, options: .regularExpression) {
                         let code = String(accumulated[range])
@@ -532,7 +503,6 @@ final class OAuthFlowManager: @unchecked Sendable {
                         ))
                     }
 
-                    // Auto-press Enter when `gh` asks "Press Enter to open github.com in your browser"
                     if !sentEnter && accumulated.localizedCaseInsensitiveContains("Press Enter") {
                         sentEnter = true
                         var nl: UInt8 = 0x0A
@@ -564,8 +534,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         return "Connected GitHub\(who) via browser OAuth — wired git push & gh CLI across sandboxes."
     }
 
-    // MARK: - RFC 9728 / RFC 8414 Discovery + RFC 7591 Registration + Token Exchange
-
     private func discoverOAuthMetadata(mcpURL: String) throws -> OAuthMetadata {
         guard let url = URL(string: mcpURL),
               let scheme = url.scheme,
@@ -579,7 +547,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         var authServerCandidates: [String] = []
         var scopes: [String] = []
 
-        // 1. Try RFC 9728 Protected Resource Metadata
         for prmStr in [
             "\(origin)/.well-known/oauth-protected-resource\(path)",
             "\(origin)/.well-known/oauth-protected-resource",
@@ -599,12 +566,10 @@ final class OAuthFlowManager: @unchecked Sendable {
                 if !authServerCandidates.isEmpty { break }
             }
         }
-        // Always include the resource origin itself as fallback (e.g. Stripe serves AS metadata on mcp.stripe.com!)
         if !authServerCandidates.contains(origin) {
             authServerCandidates.append(origin)
         }
 
-        // 2. Try RFC 8414 Authorization Server Metadata
         for base in authServerCandidates {
             let candidates: [String]
             if let bu = URL(string: base), !bu.path.isEmpty, bu.path != "/" {
@@ -737,8 +702,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         )
     }
 
-    // MARK: - Loopback 127.0.0.1 HTTP Callback Listener
-
     private func openLoopbackListener() throws -> (fd: Int32, port: UInt16) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
@@ -824,7 +787,6 @@ final class OAuthFlowManager: @unchecked Sendable {
             }
             let rawPath = String(parts[1])
 
-            // Ignore favicon probes cleanly
             if rawPath.hasPrefix("/favicon") {
                 sendHTTPResponse(fd: clientFD, status: "404 Not Found", html: "")
                 Darwin.close(clientFD)
@@ -918,8 +880,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         """
     }
 
-    // MARK: - Native Agent OAuth Store Sync (OMP SQLite & OpenCode mcp-auth.json)
-
     private var ompDBPath: String {
         URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath()
             .appendingPathComponent(".omp/agent/agent.db").path
@@ -955,8 +915,6 @@ final class OAuthFlowManager: @unchecked Sendable {
         return false
     }
 
-    /// Reads an existing OMP SQLite OAuth credential so `Sync All` can carry existing logins
-    /// (e.g. an already-authenticated Notion MCP) into OpenCode & host vault without re-auth.
     func readOMPOAuthCredential(serviceID: String, mcpURL: String) -> OAuthTokenRecord? {
         guard FileManager.default.fileExists(atPath: ompDBPath) else { return nil }
         var db: OpaquePointer?
@@ -1136,8 +1094,6 @@ final class OAuthFlowManager: @unchecked Sendable {
             chmod(openCodeMCPAuthURL.path, 0o600)
         }
     }
-
-    // MARK: - Helpers
 
     private func checkCancelled() throws {
         lock.lock()

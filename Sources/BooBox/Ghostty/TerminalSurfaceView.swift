@@ -148,8 +148,6 @@ final class TerminalSurfaceView: NSView {
         }
     }
 
-    // MARK: - View Lifecycle & Sizing
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard window != nil else { return }
@@ -176,7 +174,6 @@ final class TerminalSurfaceView: NSView {
         syncSurfaceSize()
     }
 
-    /// Updates libghostty's occlusion visibility flag (`visible == true` renders).
     func setVisible(_ visible: Bool) {
         guard let surface else { return }
         ghostty_surface_set_occlusion(surface, visible)
@@ -185,7 +182,6 @@ final class TerminalSurfaceView: NSView {
         }
     }
 
-    /// Applies an updated libghostty configuration (theme, font size, opacity) live.
     func updateConfig(_ config: ghostty_config_t) {
         guard let surface else { return }
         ghostty_surface_update_config(surface, config)
@@ -235,8 +231,6 @@ final class TerminalSurfaceView: NSView {
         addCursorRect(bounds, cursor: currentCursor)
     }
 
-    // MARK: - Focus
-
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
         if ok {
@@ -264,8 +258,6 @@ final class TerminalSurfaceView: NSView {
         }
         onFocusChange?(focused)
     }
-
-    // MARK: - Local Event Monitor
 
     private func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
         switch event.type {
@@ -299,17 +291,13 @@ final class TerminalSurfaceView: NSView {
         }
     }
 
-    // MARK: - Keyboard Input
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown, isFocused else { return false }
 
-        // Let our app's main menu shortcuts win for window/sidebar/session navigation
         if let menu = NSApp.mainMenu, menu.performKeyEquivalent(with: event) {
             return true
         }
 
-        // Check if Ghostty has a binding for this key
         if let surface {
             var ghosttyEvent = event.ghosttyKeyEvent(GHOSTTY_ACTION_PRESS)
             var flags = ghostty_binding_flags_e(0)
@@ -323,7 +311,6 @@ final class TerminalSurfaceView: NSView {
             }
         }
 
-        // Special Control keys AppKit otherwise swallows/beeps on
         if event.modifierFlags.contains(.control) {
             switch event.charactersIgnoringModifiers {
             case "\r":
@@ -527,8 +514,6 @@ final class TerminalSurfaceView: NSView {
         return first.value < 0x20
     }
 
-    // MARK: - Mouse Input
-
     override func mouseDown(with event: NSEvent) {
         guard let surface else { return }
         let mods = GhosttyInput.ghosttyMods(event.modifierFlags)
@@ -631,8 +616,6 @@ final class TerminalSurfaceView: NSView {
         ghostty_surface_mouse_pressure(surface, UInt32(event.stage), Double(event.pressure))
     }
 
-    // MARK: - Menu Actions
-
     @objc func copy(_ sender: Any?) {
         performBindingAction("copy_to_clipboard")
     }
@@ -689,8 +672,6 @@ final class TerminalSurfaceView: NSView {
         clearScreen()
     }
 
-    // MARK: - Drag & Drop
-
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         .copy
     }
@@ -720,8 +701,6 @@ final class TerminalSurfaceView: NSView {
         }
         return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
-
-    // MARK: - Callbacks From GhosttyRuntime
 
     func handleTitleChange(_ title: String) {
         onTitleChange?(title)
@@ -790,8 +769,6 @@ final class TerminalSurfaceView: NSView {
         onChildExited?(exitCode)
     }
 
-    // MARK: - Preedit helper
-
     private func syncPreedit(clearIfNeeded: Bool = true) {
         guard let surface else { return }
         if markedText.length > 0 {
@@ -804,8 +781,6 @@ final class TerminalSurfaceView: NSView {
         }
     }
 }
-
-// MARK: - NSTextInputClient
 
 extension TerminalSurfaceView: @preconcurrency NSTextInputClient {
     func hasMarkedText() -> Bool {

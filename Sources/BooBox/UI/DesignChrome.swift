@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Native macOS vibrancy surface (NSVisualEffectView) for modern translucent sidebar chrome.
 struct VisualEffectBackground: NSViewRepresentable {
     let material: NSVisualEffectView.Material
     let blendingMode: NSVisualEffectView.BlendingMode
@@ -28,8 +27,6 @@ struct VisualEffectBackground: NSViewRepresentable {
     }
 }
 
-/// Invisible AppKit hit target that initiates a native macOS window drag on mouseDown.
-/// Used only on top chrome strips so dragging inside the terminal selects text normally.
 struct WindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowDragNSView {
         WindowDragNSView()
@@ -50,13 +47,11 @@ final class WindowDragNSView: NSView {
     }
 }
 
-/// Lightweight ObservableObject hover box (avoids macOS 27 SwiftUIMacros @State dependency).
 @MainActor
 final class HoverState: ObservableObject {
     @Published var isHovered = false
 }
 
-/// Clean macOS-style borderless icon button with subtle rounded pill hover feedback.
 struct ChromeIconButton: View {
     let systemName: String
     let helpText: String
@@ -89,7 +84,6 @@ struct ChromeIconButton: View {
     }
 }
 
-/// Sleek soft-fill pill action button with refined hover highlight (no harsh outlined boxes).
 struct SoftPillButton: View {
     let title: String
     let systemName: String
@@ -143,9 +137,6 @@ struct SoftPillButton: View {
         .help(helpText)
     }
 }
-/// Unified frosted sidebar launch bar:
-/// - Primary split button: `+ New Session (⌘T)` | `▾` (more session types)
-/// - Dedicated adjacent button: `Open Folder in Sandbox… (⇧⌘O)` (native macOS directory chooser)
 struct NewSessionSplitButton: View {
     let onNewSandbox: () -> Void
     let onOpenProjectFolder: () -> Void

@@ -47,9 +47,6 @@ enum UpdateState: Equatable {
     case error(String)
 }
 
-/// Checks `apguan/boo_box` on GitHub for new releases (with fallback to `main` commit tracking)
-/// and performs verified atomic `.app` self-updates or clean local-checkout rebuilds.
-/// Respects `GeneralConfig.autoUpdateEnabled` — when toggled OFF, performs zero background network checks.
 @MainActor
 final class UpdateManager: ObservableObject {
     static let shared = UpdateManager()
@@ -65,7 +62,7 @@ final class UpdateManager: ObservableObject {
     private var launchCheckWorkItem: DispatchWorkItem?
     private var configCancellable: AnyCancellable?
     private var isChecking = false
-    private let checkIntervalSeconds: TimeInterval = 6 * 60 * 60 // 6 hours
+    private let checkIntervalSeconds: TimeInterval = 6 * 60 * 60
 
     private init() {
         let info = Bundle.main.infoDictionary
@@ -178,7 +175,6 @@ final class UpdateManager: ObservableObject {
                     if userInitiated {
                         self.state = .error(err.localizedDescription)
                     } else {
-                        // Silent on background network/offline failures so offline sandboxes stay quiet
                         self.state = .idle
                     }
                 }
@@ -201,8 +197,6 @@ final class UpdateManager: ObservableObject {
             NSWorkspace.shared.open(update.htmlURL)
         }
     }
-
-    // MARK: - GitHub API Query (Releases Primary, `main` Commit Fallback)
 
     private struct GHRelease: Decodable {
         struct Asset: Decodable {
@@ -255,7 +249,6 @@ final class UpdateManager: ObservableObject {
         let session = githubSession()
         defer { session.invalidateAndCancel() }
 
-        // 1. Check GitHub Releases first
         if let relURL = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest") {
             do {
                 let (data, resp) = try await session.data(for: githubRequest(url: relURL, userAgentVersion: currentVersion))
@@ -298,7 +291,6 @@ final class UpdateManager: ObservableObject {
             }
         }
 
-        // 2. No GitHub Release published yet -> fall back to `main` branch commit comparison
         guard let commitURL = URL(string: "https://api.github.com/repos/\(repoSlug)/commits/main") else {
             return .success(nil)
         }
@@ -321,8 +313,6 @@ final class UpdateManager: ObservableObject {
             }
 
             let localRepo = resolveLocalRepoPath()
-            // If we have the local git repo and remote SHA is already an ancestor of local HEAD
-            // (i.e. local build is ahead of origin/main), report up-to-date!
             if let repo = localRepo, gitIsAncestor(sha: latest.sha, in: repo) {
                 return .success(nil)
             }
@@ -409,8 +399,6 @@ final class UpdateManager: ObservableObject {
         }
     }
 
-    // MARK: - Verified Atomic `.zip` Release Self-Update
-
     private func installReleaseAsset(update: AvailableUpdate, downloadURL: URL) {
         let targetAppURL = Bundle.main.bundleURL.resolvingSymlinksInPath()
         guard targetAppURL.pathExtension == "app" else {
@@ -483,7 +471,6 @@ final class UpdateManager: ObservableObject {
                     throw NSError(domain: "BooBox.Updates", code: -11, userInfo: [NSLocalizedDescriptionKey: "Release archive did not contain boo_box.app"])
                 }
 
-                // Verify bundle ID & codesign integrity before replacing running app
                 let plistURL = extractedApp.appendingPathComponent("Contents/Info.plist")
                 guard let plistData = try? Data(contentsOf: plistURL),
                       let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
@@ -514,8 +501,6 @@ final class UpdateManager: ObservableObject {
             }
         }
     }
-
-    // MARK: - Local Git Checkout Rebuild Update (When Tracking `main` Commits)
 
     private func installFromLocalGitCheckout(update: AvailableUpdate, repoPath: String) {
         state = .installing(message: "Checking local git repo…")

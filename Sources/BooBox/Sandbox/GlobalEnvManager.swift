@@ -19,13 +19,6 @@ struct GlobalEnvInventory: Codable, Equatable, Sendable {
     static let empty = GlobalEnvInventory(envRoot: "", displayRoot: "~/boo_box/env", directories: [])
 }
 
-/// Manages boo_box's shared global sandbox environment (`~/boo_box/env`).
-///
-/// Design:
-/// - Any install script (`curl | sh`, `npm i -g`, `bun add -g`, `uv tool install`, `go install`,
-///   `cargo install`, tarballs, etc.) runs inside a Seatbelt sandbox with `HOME=~/boo_box/env`.
-/// - Every directory under `~/boo_box/env` containing executables is automatically discovered,
-///   listed by directory path, and prepended to `PATH` across all sandbox sessions.
 final class GlobalEnvManager: @unchecked Sendable {
     static let shared = GlobalEnvManager()
 
@@ -68,8 +61,6 @@ final class GlobalEnvManager: @unchecked Sendable {
         "test", "tests", "pkg", "src", "share", "lib", "libexec",
     ]
 
-    /// Fast native scan returning all executable bin directories under `envRoot` (plus standard roots)
-    /// so newly-installed toolchains appear on sandbox `PATH` automatically without hardcoding tools.
     static func binPaths(at envRoot: URL) -> [String] {
         let e = envRoot.path
         let sig = fastDirectorySignature(at: envRoot)
@@ -90,7 +81,6 @@ final class GlobalEnvManager: @unchecked Sendable {
                 result.append(p)
             }
         }
-        // Dynamically discover any bin/shims or depth<=2 executable folders inside envRoot
         let fm = FileManager.default
         func walk(_ dir: URL, depth: Int) {
             guard depth <= 4 else { return }
@@ -131,7 +121,6 @@ final class GlobalEnvManager: @unchecked Sendable {
 
         walk(envRoot, depth: 0)
 
-        // Always include standard default bin roots so tools installed mid-session resolve immediately
         for standard in [
             "\(e)/bin",
             "\(e)/.local/bin",
@@ -150,7 +139,6 @@ final class GlobalEnvManager: @unchecked Sendable {
         return result
     }
 
-    /// Environment variables routing global installs from inside any sandbox directly into `~/boo_box/env`.
     static func environmentVariables(at envRoot: URL, realHome: String) -> [String: String] {
         let e = envRoot.path
         let fm = FileManager.default
@@ -243,8 +231,6 @@ final class GlobalEnvManager: @unchecked Sendable {
         }
     }
 
-    /// Runs an arbitrary install script inside a Seatbelt sandbox targeting `envRoot` (`HOME=envRoot`),
-    /// returning combined stdout/stderr output.
     func runInstallScript(
         _ rawScript: String,
         at envRoot: URL,

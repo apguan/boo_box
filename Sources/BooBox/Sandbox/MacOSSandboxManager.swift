@@ -103,17 +103,6 @@ struct SavedMacSandboxItem: Identifiable, Sendable {
     let fileCount: Int
 }
 
-/// Manages macOS kernel-level Seatbelt (`sandbox-exec`) sessions persisted under
-/// `~/boo_box/sessions/<session-id>/`.
-///
-/// Security model:
-/// - Default-denies ALL reads under the user's real `$HOME` (blocking Desktop, Documents,
-///   Downloads, `~/.ssh`, `~/.aws`, Keychain, other repos, and all sibling sessions).
-/// - Allows read-only access to system/Homebrew/user CLI toolchains so existing Mac tools
-///   (`omp`, `opencode`, `bun`, `node`, `pnpm`, `uv`, `git`, `cargo`) work immediately with
-///   zero setup.
-/// - Default-denies ALL filesystem writes everywhere except this session's own directory
-///   (`~/boo_box/sessions/<id>/`) and standard POSIX TTY/null device nodes.
 final class MacOSSandboxManager: @unchecked Sendable {
     static let shared = MacOSSandboxManager()
 
@@ -128,8 +117,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         cleanupStaleTemplateArtifacts()
         cleanupStaleSessionTrash()
     }
-
-    // MARK: - Create / Load / Cleanup
 
     func validateProjectDirectory(_ url: URL) throws -> URL {
         let resolved = url.resolvingSymlinksInPath()
@@ -157,22 +144,31 @@ final class MacOSSandboxManager: @unchecked Sendable {
     private var activeCloneCancelled = false
     private let hostLoginPathLock = NSLock()
     private var cachedHostLoginPathEntries: [String]?
+    private var hostLoginPathCachedAt: CFAbsoluteTime = 0
+    private static let hostLoginPathTTL: CFAbsoluteTime = 300.0
 
     struct InheritedHostTools: Sendable {
         let pathDirs: [String]
         let extraHomeReadSubpaths: [String]
     }
 
-    /// Discovers the user's real login shell `$PATH` once (cached in memory, 2.5s cap) merged with
-    /// the process environment `$PATH` (so CLI launches like `boo .` keep active shell toolchains).
-    func hostLoginPathEntries() -> [String] {
+    func refreshHostLoginPath() {
         hostLoginPathLock.lock()
-        if let cached = cachedHostLoginPathEntries {
+        cachedHostLoginPathEntries = nil
+        hostLoginPathCachedAt = 0
+        hostLoginPathLock.unlock()
+    }
+
+    func hostLoginPathEntries(forceRefresh: Bool = false) -> [String] {
+        let now = CFAbsoluteTimeGetCurrent()
+        hostLoginPathLock.lock()
+        if !forceRefresh,
+           let cached = cachedHostLoginPathEntries,
+           (now - hostLoginPathCachedAt) < Self.hostLoginPathTTL {
             hostLoginPathLock.unlock()
             return cached
         }
         hostLoginPathLock.unlock()
-
         var entries: [String] = []
         var seen = Set<String>()
         func appendEntries(from rawPath: String) {
@@ -184,8 +180,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // 1. Probe login interactive shell PATH once so Finder/Dock launches inherit Homebrew, fnm,
-        //    cargo, conda, mise, /pkg/env/global/bin, ~/.orbstack/bin, etc.
         let shellPath: String = {
             if let s = ProcessInfo.processInfo.environment["SHELL"],
                (s.hasSuffix("/zsh") || s.hasSuffix("/bash")),
@@ -227,25 +221,22 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
             _ = sem.wait(timeout: .now() + 0.5)
             if let raw = String(data: box.data, encoding: .utf8) {
-                // Take last non-empty line in case shell rc printed anything before PATH
                 let lastLine = raw.split(whereSeparator: \.isNewline).last.map(String.init) ?? raw
                 appendEntries(from: lastLine)
             }
         }
 
-        // 2. Also merge current process PATH (captures live CLI invocations like `boo .`)
         if let procPath = ProcessInfo.processInfo.environment["PATH"] {
             appendEntries(from: procPath)
         }
 
         hostLoginPathLock.lock()
         cachedHostLoginPathEntries = entries
+        hostLoginPathCachedAt = CFAbsoluteTimeGetCurrent()
         hostLoginPathLock.unlock()
         return entries
     }
 
-    /// Returns true if a host `$PATH` directory is safe to bleed into macOS Sandboxes read-only.
-    /// Refuses personal data, credential stores, browser profiles, other users, `/Volumes`, and `~/boo_box`.
     func isSafeInheritedHostPathDir(_ resolvedPath: String) -> Bool {
         let clean = resolvedPath.count > 1 && resolvedPath.hasSuffix("/")
             ? String(resolvedPath.dropLast())
@@ -264,10 +255,8 @@ final class MacOSSandboxManager: @unchecked Sendable {
 
         let realHome = realHomeURL.path
         if !clean.hasPrefix("/Users/") {
-            // System / Homebrew / /usr/local / /Applications / /Library / /pkg / /nix — already RO by default
             return true
         }
-        // Inside /Users: ONLY allow safe tool/runtime dirs inside this user's own home
         guard clean.hasPrefix(realHome + "/") else { return false }
 
         let booboxRoot = BooBoxPaths.rootDirURL.resolvingSymlinksInPath().path
@@ -319,8 +308,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return true
     }
 
-    /// Whether a `.../bin` directory's parent can safely be granted read-only access for sibling `lib/`/`share/`.
-    /// Explicitly refuses parents that may hold credentials or host sockets (`~/.cargo`, `~/.docker`, `~/.orbstack`, etc.).
     private func canExpandToolchainParent(_ parent: String) -> Bool {
         let realHome = realHomeURL.path
         let neverExpand: Set<String> = [
@@ -341,7 +328,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return isSafeInheritedHostPathDir(parent)
     }
 
-    /// Computes safe read-only inherited `$PATH` directories + `$HOME` read subpaths, respecting user Deny List.
     func discoveredSafeHostToolchains(config cfg: BooBoxConfig) -> InheritedHostTools {
         let access = cfg.sandboxAccess
         guard access.inheritHostPath else {
@@ -389,7 +375,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
     }
 
 
-    /// Immediately cancels an in-flight GUI project clone and reaps its partial session directory in the background.
     func cancelActiveClone() {
         activeCloneLock.lock()
         activeCloneCancelled = true
@@ -522,8 +507,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return sandbox
     }
 
-    /// Adopts a session whose `workspace/` was already APFS-cloned by the `boo` CLI
-    /// (zero double-cloning and zero macOS TCC Desktop/Documents hangs).
     func adoptPreclonedSession(
         id: UUID,
         name: String,
@@ -558,9 +541,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return nil
     }
 
-    /// Refreshes `templateDir` from `workspaceDir` asynchronously (skipping full re-clone when unchanged
-    /// or using ~0.5s `--delta-in-place` when only a few files changed) AND pre-warms 1 spare APFS clone
-    /// (`warmCloneURL(for:)`) with matching `.warm-meta-*.json` so both `⌘T` (<1 ms) and `boo .` (~0.5 s) are instant.
     func snapshotTemplateInBackground(from workspaceDir: URL, to templateDir: URL, excludeEnvFiles: Bool, skipHeavyDirs: Bool) {
         DispatchQueue.global(qos: .utility).async { [self] in
             let fm = FileManager.default
@@ -572,7 +552,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             let sessMetaData = try? Data(contentsOf: sessMetaURL)
             let tmplMetaData = try? Data(contentsOf: tmplMetaURL)
 
-            // Fast path 1: template already exists and metadata matches byte-for-byte — skip template clone completely!
             if fm.fileExists(atPath: templateDir.path),
                let sData = sessMetaData,
                let tData = tmplMetaData,
@@ -581,7 +560,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
                 return
             }
 
-            // Fast path 2: template exists with prior metadata — try ~0.9s delta-in-place sync before full re-clone
             if fm.fileExists(atPath: templateDir.path),
                fm.fileExists(atPath: tmplMetaURL.path),
                let helperURL = self.resolveCloneHelperURL(),
@@ -600,7 +578,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
                 return
             }
 
-            // Full template snapshot (first time ever or flag change)
             let stageDir = parent.appendingPathComponent(".stage-\(UUID().uuidString.prefix(8))", isDirectory: true)
             do {
                 try cloneProjectDirectory(
@@ -663,8 +640,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - 1-Slot Warm APFS Clone Pool (<1ms ⌘T & ~0.5s `boo .` on huge monorepos)
-
     private let warmCloneLock = NSLock()
     private var warmCloneBuilding: Set<String> = []
 
@@ -686,59 +661,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return templatesRoot.appendingPathComponent(".warm-meta-\(key).json")
     }
 
-    /// Atomically moves a pre-warmed APFS clone into a brand-new session workspace (<1 ms!)
-    /// and schedules replenishing the next warm spare in the background.
-    func popWarmProjectSession(
-        for templateDir: URL,
-        id: UUID,
-        name: String,
-        excludeEnvFiles: Bool,
-        skipHeavyDirs: Bool
-    ) -> MacSandboxSession? {
-        let warmURL = warmCloneURL(for: templateDir)
-        let warmMeta = warmMetaURL(for: templateDir)
-        let fm = FileManager.default
-        warmCloneLock.lock()
-        let ready = fm.fileExists(atPath: warmURL.path) && !warmCloneBuilding.contains(warmURL.path)
-        if ready {
-            warmCloneBuilding.insert(warmURL.path)
-        }
-        warmCloneLock.unlock()
-
-        guard ready else { return nil }
-
-        let shortID = "s-\(id.uuidString.prefix(8).lowercased())"
-        let sessionDir = sessionsRootURL.appendingPathComponent(shortID, isDirectory: true).resolvingSymlinksInPath()
-        let wsDir = sessionDir.appendingPathComponent("workspace", isDirectory: true)
-        do {
-            try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
-            try fm.moveItem(at: warmURL, to: wsDir)
-            try? fm.removeItem(at: warmMeta)
-            let sandbox = try materializeSession(
-                id: id,
-                shortID: shortID,
-                name: name,
-                createdAt: Date(),
-                hasUserCustomName: false,
-                sourceProjectPath: templateDir.path,
-                sessionDir: sessionDir
-            )
-            applyQuarantineAttribute(to: wsDir.path)
-
-            warmCloneLock.lock()
-            warmCloneBuilding.remove(warmURL.path)
-            warmCloneLock.unlock()
-
-            replenishWarmCloneInBackground(for: templateDir, excludeEnvFiles: excludeEnvFiles, skipHeavyDirs: skipHeavyDirs)
-            return sandbox
-        } catch {
-            warmCloneLock.lock()
-            warmCloneBuilding.remove(warmURL.path)
-            warmCloneLock.unlock()
-            try? fm.removeItem(at: sessionDir)
-            return nil
-        }
-    }
 
     func replenishWarmCloneInBackground(for templateDir: URL, excludeEnvFiles: Bool, skipHeavyDirs: Bool) {
         let warmURL = warmCloneURL(for: templateDir)
@@ -790,7 +712,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
                         try? fm.removeItem(at: warmURL)
                     }
                 }
-                // Write `.warm-meta-*.json` BEFORE exposing `.warm-*` so `boo .` never observes a dir without metadata
                 if let metaData = try? Data(contentsOf: tmplMeta) {
                     try? metaData.write(to: warmMeta, options: .atomic)
                 } else {
@@ -803,18 +724,7 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
     }
 
-    func cleanupWarmClones() {
-        let templatesRoot = realHomeURL.appendingPathComponent("boo_box/templates", isDirectory: true)
-        DispatchQueue.global(qos: .utility).async {
-            let fm = FileManager.default
-            guard let entries = try? fm.contentsOfDirectory(atPath: templatesRoot.path) else { return }
-            for name in entries where name.hasPrefix(".warm-") {
-                try? fm.removeItem(at: templatesRoot.appendingPathComponent(name))
-            }
-        }
-    }
 
-    /// Reaps any orphaned `.stage-*`, `.warm-stage-*`, and `.trash-*` temp folders left by interrupted runs.
     func cleanupStaleTemplateArtifacts() {
         let templatesRoot = realHomeURL.appendingPathComponent("boo_box/templates", isDirectory: true)
         DispatchQueue.global(qos: .background).async {
@@ -901,7 +811,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         )
         writeMetadata(meta, to: sandbox.metadataURL)
     }
-    // MARK: - APFS Zero-Copy Project Cloning (`clonefile(2)`)
 
     private static let heavyDirs: Set<String> = [
         "node_modules", ".venv", "venv", "target", ".build", "__pycache__",
@@ -920,7 +829,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         skipHeavyDirs: Bool,
         trackAsActiveClone: Bool = false
     ) throws {
-        // Prefer compiled multi-threaded native `boobox-clone` helper (~2s on 70k-file monorepos)
         if let helperURL = resolveCloneHelperURL() {
             let proc = Process()
             proc.executableURL = helperURL
@@ -997,7 +905,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             let isDir = !isSymlink && (vals?.isDirectory == true)
             let isRegular = vals?.isRegularFile == true
 
-            // Skip Unix domain sockets, FIFOs, and special device nodes (e.g. .turbo daemon sockets)
             if !isDir && !isSymlink && !isRegular {
                 continue
             }
@@ -1035,8 +942,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - Semantic Session Naming (Tier 1 Initial + Tier 2 Live Context Upgrades)
-
     private static let boringBranches: Set<String> = ["main", "master", "HEAD"]
     private static let subpackageMarkers: [String] = [
         "package.json", "Cargo.toml", "pyproject.toml", "go.mod", "Package.swift",
@@ -1046,7 +951,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         "login", "env", "sandbox-exec", "boo_box", "workspace", "~", "/",
     ]
 
-    /// Appends `#2`, `#3`, … only when `base` collides with an existing session name.
     func disambiguatedName(base: String, avoiding existingNames: Set<String>) -> String {
         let cleanBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
         let seed = cleanBase.isEmpty ? "scratch" : cleanBase
@@ -1063,13 +967,10 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return "\(seed) #\(Int.random(in: 1000...9999))"
     }
 
-    /// Clean initial name for a scratch sandbox: `scratch`, `scratch #2`, …
     func semanticScratchName(avoiding existingNames: Set<String>) -> String {
         disambiguatedName(base: "scratch", avoiding: existingNames)
     }
 
-    /// Clean initial name for a cloned project sandbox: `<repo>` (or `<repo> · <branch>` when on a feature branch),
-    /// disambiguated with `#2`, `#3`, … only if another open/saved session already shares that exact name.
     func semanticProjectName(
         projectName: String,
         sourceDir: URL?,
@@ -1086,8 +987,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return disambiguatedName(base: base, avoiding: existingNames)
     }
 
-    /// Reads the active Git branch from `.git/HEAD` directly (~0.05 ms, zero subprocess forks).
-    /// Walks upward from `directory` up to `boundaryDir` to handle subdirectories and cloned repos.
     func readGitBranch(in directory: String, boundaryDir: String) -> String? {
         let fm = FileManager.default
         let boundary = URL(fileURLWithPath: boundaryDir).standardizedFileURL.path
@@ -1126,10 +1025,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return nil
     }
 
-    /// Live Tier 2 semantic session name inferred from current workspace state:
-    /// 1) Non-shell agent/tool OSC title (e.g. Claude / omp / Codex task title),
-    /// 2) Cloned project + active Git feature branch + monorepo sub-package (`repo/api · feat/auth`),
-    /// 3) Scratch workspace cloned repo folder + branch (`my-repo · fix-bug`).
     func inferSemanticSessionName(
         for sandbox: MacSandboxSession,
         currentPwd: String?,
@@ -1144,13 +1039,11 @@ final class MacOSSandboxManager: @unchecked Sendable {
             activeDir = wsPath
         }
 
-        // 1. Meaningful agent/tool OSC title (filtered to reject shells, raw paths, and sandbox IDs)
         if let cleanedTitle = Self.cleanSemanticOSCTitle(oscTitle, for: sandbox) {
             if let repoBase = baseProjectName(for: sandbox) {
                 if cleanedTitle.lowercased().hasPrefix(repoBase.lowercased()) {
                     return cleanedTitle
                 }
-                // Keep short titles paired with repo context; long task titles stand alone cleanly
                 if cleanedTitle.count <= 16 {
                     return "\(repoBase) · \(cleanedTitle)"
                 }
@@ -1159,7 +1052,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             return cleanedTitle
         }
 
-        // 2. Cloned project sandbox -> `<repo>[/<subpkg>][ · <branch>]`
         if let repoBase = baseProjectName(for: sandbox) {
             let subpkg = detectSubpackageName(currentDir: activeDir, workspaceRoot: wsPath)
             let branch = readGitBranch(in: activeDir, boundaryDir: wsPath)
@@ -1175,7 +1067,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             } else {
                 desired = targetBase
             }
-            // Preserve existing `#N` disambiguator if base hasn't changed (prevents oscillation)
             if sandbox.name.lowercased() == desired.lowercased()
                 || sandbox.name.lowercased().hasPrefix(desired.lowercased() + " #") {
                 return nil
@@ -1185,7 +1076,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             return disambiguatedName(base: desired, avoiding: others)
         }
 
-        // 3. Scratch sandbox -> detect cloned/entered top-level project folder + its branch
         var folderName: String? = nil
         var folderPath: String? = nil
         if let pwd = currentPwd, pwd.hasPrefix(wsPath + "/") {
@@ -1234,7 +1124,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return disambiguatedName(base: desired, avoiding: others)
     }
 
-    /// Extracts a clean repo name from `sandbox.sourceProjectPath` (stripping template `-<10hex>` suffix if present).
     private func baseProjectName(for sandbox: MacSandboxSession) -> String? {
         guard let src = sandbox.sourceProjectPath, !src.isEmpty else { return nil }
         let raw = URL(fileURLWithPath: src).lastPathComponent
@@ -1242,8 +1131,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return cleaned.isEmpty ? nil : cleaned
     }
 
-    /// Strips `boo_box`'s internal template hash suffix (`<project>-<10-hex-chars>`) when `sourceProjectPath`
-    /// points into `~/boo_box/templates/`.
     static func stripTemplateHashSuffix(_ raw: String) -> String {
         let parts = raw.split(separator: "-", omittingEmptySubsequences: false)
         if parts.count >= 2, let last = parts.last, last.count == 10,
@@ -1263,8 +1150,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return String(branch.prefix(23)) + "…"
     }
 
-    /// Detects the nearest nested sub-package directory strictly inside `workspaceRoot`
-    /// (e.g. `workspace/apps/api/src` -> `"api"` when `apps/api/package.json` exists).
     private func detectSubpackageName(currentDir: String, workspaceRoot: String) -> String? {
         let fm = FileManager.default
         let root = URL(fileURLWithPath: workspaceRoot).standardizedFileURL.path
@@ -1287,13 +1172,10 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return nil
     }
 
-    /// Filters terminal OSC titles to keep genuine agent/task titles while rejecting bare shells,
-    /// raw file paths, host prompts, and internal sandbox IDs.
     static func cleanSemanticOSCTitle(_ raw: String?, for sandbox: MacSandboxSession) -> String? {
         guard var title = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
             return nil
         }
-        // Strip leading spinner / status glyphs commonly emitted by CLI coding agents
         let leadingTrim = CharacterSet(charactersIn: "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✳⠐⠒⠂•●◦⏳✓✔✗✖⚡🤖 ")
         while let first = title.unicodeScalars.first, leadingTrim.contains(first) {
             title.unicodeScalars.removeFirst()
@@ -1305,11 +1187,8 @@ final class MacOSSandboxManager: @unchecked Sendable {
         if genericShellTitles.contains(lower) { return nil }
         if title.hasPrefix("/") || title.hasPrefix("~/") || title.hasPrefix("workspace/") { return nil }
         if title.contains(sandbox.shortID) || title.contains(sandbox.sessionDir.path) { return nil }
-        // Reject `user@host: path` or `host: ~/dir` shell default titles
         if title.contains("@") && title.contains(":") { return nil }
-        // Reject bare paths ending in directory segments with slashes (unless short repo/subpkg)
         if title.filter({ $0 == "/" }).count >= 2 && !title.contains(" ") { return nil }
-        // Reject noisy command lines that are just `cd ...` or `ls`
         let firstWord = lower.split(separator: " ").first.map(String.init) ?? lower
         if ["cd", "ls", "ll", "pwd", "clear", "exit", "cat", "echo", "zsh", "bash", "sh"].contains(firstWord) {
             return nil
@@ -1319,7 +1198,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
         return title
     }
-    /// Counts top-level edits in `.overlay/upper/` + recorded whiteouts/opaque dirs for an overlay session.
     func overlayEditCount(for sandbox: MacSandboxSession) -> Int {
         let fm = FileManager.default
         var edits = 0
@@ -1351,8 +1229,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return items.filter { $0 != ".DS_Store" }.count
     }
 
-    /// Instant (<0.2 ms) non-blocking deletion: unmounts any CoW overlay first, atomically renames the
-    /// session dir to a hidden `.trash-*` path so the UI updates immediately, then deletes asynchronously.
     func deleteSessionDir(_ sandbox: MacSandboxSession) {
         if sandbox.isOverlay || OverlayClient.isPathNFSMounted(sandbox.workspaceDir.path) {
             OverlayClient.shared.unmount(sessionID: sandbox.shortID, mountPoint: sandbox.workspaceDir.path)
@@ -1371,7 +1247,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
     }
 
-    /// Loads a single persisted sandbox session directory by `shortID` (e.g. `s-1a2b3c4d`) for relaunch restore.
     func loadSession(shortID: String) -> MacSandboxSession? {
         let fm = FileManager.default
         let dir = sessionsRootURL.appendingPathComponent(shortID, isDirectory: true).resolvingSymlinksInPath()
@@ -1447,7 +1322,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             )
             let count = workspaceFileCount(for: sandbox)
             if count == 0 {
-                // Clean up empty abandoned session dirs asynchronously (never stall sidebar refresh)
                 deleteSessionDir(sandbox)
             } else {
                 let displayCount = sandbox.isOverlay ? overlayEditCount(for: sandbox) : count
@@ -1462,8 +1336,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         func quote(_ s: String) -> String {
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
-        // Scrub inherited host environment with `env -i` so zero host secrets leak
-        // even when boo_box is launched from a shell with exported tokens.
         var envArgs = launchEnvironment(for: sandbox)
         envArgs["TERM"] = "xterm-ghostty"
         envArgs["TERM_PROGRAM"] = "ghostty"
@@ -1541,7 +1413,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             "BOOBOX_SESSION_ID": sandbox.shortID,
             "BOOBOX_WORKSPACE": sandbox.workspaceDir.path,
             "BOOBOX_CLEAR_BANNER": "1",
-            // Fast monorepo Git defaults inside sandboxes (no .git/config mutation; disables fsmonitor daemon sockets inside Seatbelt)
             "GIT_CONFIG_COUNT": "4",
             "GIT_CONFIG_KEY_0": "core.preloadIndex",
             "GIT_CONFIG_VALUE_0": "true",
@@ -1551,10 +1422,9 @@ final class MacOSSandboxManager: @unchecked Sendable {
             "GIT_CONFIG_VALUE_2": "true",
             "GIT_CONFIG_KEY_3": "core.fsmonitor",
             "GIT_CONFIG_VALUE_3": "false",
+            "GIT_CEILING_DIRECTORIES": sandbox.sessionDir.path,
             "PATH": buildSandboxPATH(for: sandbox, config: cfg),
         ]
-        // Read-only host language runtime roots (bleed IN read-only so cargo/pyenv/rbenv/mise/asdf/nvm/volta/sdkman
-        // work out of the box without copying gigabytes; writes remain jailed inside the sandbox).
         let deniedPaths = access.resolvedDeniedPaths()
         let readOnlyHostRuntimes: [(String, String)] = [
             ("RUSTUP_HOME", "\(realHome)/.rustup"),
@@ -1577,7 +1447,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
                 env[k] = v
             }
         }
-        // Ensure user Deny List also suppresses any host runtime path injected by GlobalEnvManager
         for runtimeKey in ["RUSTUP_HOME", "PYENV_ROOT", "RBENV_ROOT", "ASDF_DATA_DIR", "MISE_DATA_DIR", "SDKMAN_DIR", "NVM_DIR", "VOLTA_HOME"] {
             if let val = env[runtimeKey], access.isPathDenied(val, denied: deniedPaths) {
                 env.removeValue(forKey: runtimeKey)
@@ -1609,7 +1478,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
             env["BOOBOX_CACHE_MODE"] = cacheCfg.accessMode.rawValue
         }
-        // Opt-in host capabilities (configured in Settings → Sandbox Access)
         if access.allowHostGitConfig {
             let hostGitConfig = "\(realHome)/.gitconfig"
             if FileManager.default.fileExists(atPath: hostGitConfig),
@@ -1625,7 +1493,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         if access.allowDockerSocket, let dockerSock = resolveHostDockerSocket() {
             env["DOCKER_HOST"] = "unix://\(dockerSock)"
         }
-        // Host secret vault & egress proxy (phantom tokens + Base-URL routes + session-local public CA; real secrets NEVER enter sandbox)
         let caDir = sandbox.homeDir.appendingPathComponent(".boobox-ca", isDirectory: true)
         let proxyEnv = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides, caDir: caDir).env
         for (k, v) in proxyEnv {
@@ -1654,8 +1521,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
         return nil
     }
-
-    // MARK: - Private Setup
 
     private func materializeSession(
         id: UUID,
@@ -1697,7 +1562,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // Tag workspace with macOS quarantine attribute to block silent Finder app execution (skip on NFS mount)
         if !isOverlay {
             applyQuarantineAttribute(to: workspaceDir.path)
         }
@@ -1719,10 +1583,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             profileURL: profileURL,
             metadataURL: metadataURL
         )
-        // Write fresh Seatbelt SBPL profile + isolated .zshrc + optional first-run setup script
-        // Symlink enabled host CLI tool config dirs/files (e.g. ~/.omp, ~/.config/opencode, ~/.claude, ~/.codex)
-        // into the session's $HOME so agent CLIs launch with existing auth & settings, while keeping all other
-        // host files kernel-denied.
         syncSharedConfigSymlinks(in: homeDir, config: cfg)
 
         if cfg.secretsNetwork.proxyEnabled {
@@ -1731,7 +1591,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         let sbpl = generateSBPLProfile(for: sandbox, config: cfg)
         try sbpl.write(to: profileURL, atomically: true, encoding: .utf8)
 
-        // Write 0600 env export file sourced & hot-reloaded by .zshrc (keeps secret values off process argv / `ps`).
         writeSandboxEnvFile(for: sandbox, config: cfg)
         let setupScript = cfg.ephemeralSetup.sandboxSetupScript.trimmingCharacters(in: .whitespacesAndNewlines)
         let setupScriptURL = homeDir.appendingPathComponent(".boobox-setup.sh")
@@ -1775,15 +1634,12 @@ final class MacOSSandboxManager: @unchecked Sendable {
         return sandbox
     }
 
-    /// Creates/refreshes `$HOME` symlinks for enabled CLI tool configs and removes stale symlinks
-    /// if the user later disables a tool in Settings → Sandbox Access.
     private func syncSharedConfigSymlinks(in homeDir: URL, config cfg: BooBoxConfig) {
         let fm = FileManager.default
         let realHome = realHomeURL.path
         let desired = cfg.sandboxAccess.resolvedSharedConfigMappings(realHome: realHome)
         let desiredLinkPaths = Set(desired.map { homeDir.appendingPathComponent($0.relativePath).path })
 
-        // 1. Remove any previously-managed symlink in $HOME (or $HOME/.config, $HOME/.local/{share,state}) toggled OFF
         let scanRoots = [
             homeDir,
             homeDir.appendingPathComponent(".config", isDirectory: true),
@@ -1804,7 +1660,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // 2. Ensure each enabled CLI tool config is symlinked to its host path
         for mapping in desired {
             let linkURL = homeDir.appendingPathComponent(mapping.relativePath)
             let parentURL = linkURL.deletingLastPathComponent()
@@ -1818,7 +1673,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
                     }
                     try? fm.removeItem(at: linkURL)
                 } else {
-                    // Preserve any previous local sandbox-only config before linking host config
                     let backupURL = parentURL.appendingPathComponent("\(linkURL.lastPathComponent).sandbox-local")
                     _ = try? fm.removeItem(at: backupURL)
                     try? fm.moveItem(at: linkURL, to: backupURL)
@@ -1858,7 +1712,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // Shared package cache path rules
         if cfg.packageCache.enabled {
             let cachePath = cfg.packageCache.resolvedCacheURL().path
             if !extraReadPaths.contains(cachePath) {
@@ -1867,7 +1720,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             if cfg.packageCache.accessMode == .readWrite {
                 extraWritePaths.append(cachePath)
             }
-            // Allow stat on parent dirs when cache path is nested inside realHome
             var cursor = URL(fileURLWithPath: cachePath).deletingLastPathComponent().path
             while cursor.hasPrefix(realHomeURL.path) && cursor.count > realHomeURL.path.count {
                 if !extraMetadataPaths.contains(cursor) {
@@ -1877,7 +1729,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // User-configured extra read-only paths (Settings → Sandbox Access)
         let access = cfg.sandboxAccess
         let allExtraRead = access.extraReadPaths + cfg.ephemeralSetup.sandboxExtraReadPaths
         var extraReadLiterals: [String] = []
@@ -1907,7 +1758,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             addAncestorMetadata(for: resolved)
         }
 
-        // Dynamic read-only bleed-in of safe toolchain dirs discovered from host login `$PATH`
         let inheritedTools = discoveredSafeHostToolchains(config: cfg)
         for inheritedDir in inheritedTools.extraHomeReadSubpaths {
             if !extraReadPaths.contains(inheritedDir) {
@@ -1915,7 +1765,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
             addAncestorMetadata(for: inheritedDir)
         }
-        // Also allow read-only host runtime dirs (`~/.local/share/mise`, `~/.sdkman`) when present & not denied
         for extraRuntime in ["\(realHomeURL.path)/.local/share/mise", "\(realHomeURL.path)/.sdkman"] {
             if FileManager.default.fileExists(atPath: extraRuntime),
                !access.isPathDenied(extraRuntime, denied: deniedPaths),
@@ -1945,8 +1794,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             addAncestorMetadata(for: dockerSock)
         }
 
-        // Enabled host CLI tool configs (RW passthrough — tools can edit their own config/auth while all
-        // other host files, Desktop, Documents, ~/.ssh, and real repos stay kernel-denied).
         for mapping in access.resolvedSharedConfigMappings(realHome: realHomeURL.path) {
             if mapping.isFile {
                 if !extraReadLiterals.contains(mapping.hostPath) {
@@ -1966,7 +1813,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             addAncestorMetadata(for: mapping.hostPath)
         }
 
-        // Persistent sandbox-installed global toolchains (`~/boo_box/tools` RW, isolated from host /opt/homebrew)
         if access.persistentSandboxTools {
             let toolsPath = access.resolvedToolsURL().path
             if !extraReadPaths.contains(toolsPath) {
@@ -1990,9 +1836,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             extraWritePaths.map { "    (subpath \"\(sbplEscape($0))\")" } +
             extraWriteLiterals.map { "    (literal \"\(sbplEscape($0))\")" }
         ).joined(separator: "\n")
-        // User-configured Deny List: emitted LAST among filesystem rules so macOS Seatbelt
-        // (last-matching-rule-wins) guarantees user blocks override `(allow default)`, inherited `$PATH`,
-        // Homebrew, `/Applications`, and custom paths.
         let userDenyBlock: String = {
             guard !deniedPaths.isEmpty else { return "" }
             var rules: [String] = []
@@ -2181,8 +2024,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         """
     }
 
-    /// Loaded on BOTH interactive and non-interactive (`zsh -c`) shells inside the sandbox
-    /// to keep shell navigation (`cd`/`pushd`) inside the session workspace (resolving symlinks).
     private func generateSandboxZshenv(for sandbox: MacSandboxSession) -> String {
         let wsPath = sandbox.workspaceDir.path.replacingOccurrences(of: "'", with: "'\\''")
         return """
@@ -2238,10 +2079,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
         """
     }
-    /// macOS `/usr/bin/mktemp` (no-arg and `-t` forms) ignores `$TMPDIR` and calls
-    /// `confstr(_CS_DARWIN_USER_TEMP_DIR)` (`/var/folders/.../T/`), which Seatbelt denies.
-    /// This read-only shim routes default/template-less `mktemp` calls into `$TMPDIR`
-    /// (`~/boo_box/sessions/<id>/.tmp`) while preserving explicit paths and keeping `/var/folders` locked.
     private static let mktempShimScript = """
     #!/bin/sh
     has_p=0
@@ -2274,13 +2111,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
     exec /usr/bin/mktemp "$@"
     """
 
-    /// Instant APFS move-aside shim for `rm -rf <dir...>` inside sandboxes.
-    ///
-    /// Deleting massive directory trees (e.g. monorepo `node_modules` with 300k+ APFS inodes)
-    /// serially via `/bin/rm -rf` blocks for 15–30s under XNU's APFS catalog lock. For safe
-    /// recursive-force deletes (`-r`/`-R` + `-f`, no `-i`/`-I`/`-v`/`-P`/`-W`), this shim
-    /// atomically `mv`s target directories into `$TMPDIR/.rm-trash/` (<1 ms) and reaps them
-    /// asynchronously with detached stdio so callers/pipes never block. Opt out with `BOOBOX_SYNC_RM=1`.
     private static let rmShimScript = """
     #!/bin/sh
     if [ "${BOOBOX_SYNC_RM:-0}" = "1" ] || [ -z "${TMPDIR:-}" ] || [ ! -d "${TMPDIR:-}" ]; then
@@ -2359,11 +2189,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
     exit "$fallback_rc"
     """
 
-    /// APFS copy-on-write shim for recursive `cp` (`cp -r` / `-R` / `-a`) inside sandboxes.
-    ///
-    /// Attempts `/bin/cp -c` (kernel `clonefile(2)`, 0 extra SSD blocks, 10-100x faster on large trees)
-    /// when the target does not already exist and flags are CoW-safe; transparently falls back to `/bin/cp`
-    /// for non-recursive, cross-volume, interactive/verbose, or existing-target copies. Opt out with `BOOBOX_NO_COW_CP=1`.
     private static let cpShimScript = """
     #!/bin/sh
     if [ "${BOOBOX_NO_COW_CP:-0}" = "1" ]; then
@@ -2410,8 +2235,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
     exec /bin/cp "$@"
     """
 
-    /// Zero-Keychain, zero-host-gitconfig POSIX Git credential helper backed by `$GH_TOKEN`
-    /// (injected via `0600 ~/.boobox-env.sh` and hot-reloaded on every `preexec`/`precmd`).
     private static let gitCredShimScript = """
     #!/bin/sh
     [ "$1" = "get" ] || exit 0
@@ -2420,9 +2243,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
     printf 'username=x-access-token\\npassword=%s\\n' "$GH_TOKEN"
     """
 
-    /// Hot-reloads `$HOME/.boobox-env.sh` right before invoking real `git` so even pre-existing
-    /// shells and already-running coding agents (`claude`/`omp`/`codex`) pick up new GitHub OAuth
-    /// credentials immediately with zero restart.
     private static let gitShimScript = """
     #!/bin/sh
     [ -f "$HOME/.boobox-env.sh" ] && . "$HOME/.boobox-env.sh"
@@ -2434,8 +2254,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
     exec /usr/bin/git "$@"
     """
 
-    /// Hot-reloads `$HOME/.boobox-env.sh` right before invoking real `gh` so `gh pr`/`gh auth`
-    /// immediately pick up newly connected GitHub credentials inside already-open tabs and agents.
     private static let ghShimScript = """
     #!/bin/sh
     [ -f "$HOME/.boobox-env.sh" ] && . "$HOME/.boobox-env.sh"
@@ -2466,9 +2284,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         }
     }
 
-    /// Writes (or refreshes) a sandbox's private `0600 ~/.boobox-env.sh` and `0555` credential/CLI shims.
-    /// Called both on session creation/resume and immediately whenever Connections/Env settings change so
-    /// already-open shells and running agents hot-reload new or revoked tokens on the very next command.
     func writeSandboxEnvFile(for sandbox: MacSandboxSession, config cfg: BooBoxConfig) {
         let fm = FileManager.default
         let homeDir = sandbox.homeDir
@@ -2483,9 +2298,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             config: cfg,
             overrides: sandbox.overrides
         )
-        // Inject Vault phantom tokens, Base-URL routes, and Selective-MITM CA env vars into `.boobox-env.sh`
-        // so already-open shells hot-reload newly imported credentials immediately, and phantom tokens ALWAYS
-        // replace plaintext Connection tokens whenever covered by the sidecar proxy!
         let caDir = homeDir.appendingPathComponent(".boobox-ca", isDirectory: true)
         let proxyResult = SecretsVaultManager.shared.sandboxEnvironment(for: sandbox.shortID, overrides: sandbox.overrides, caDir: caDir)
         let proxyEnv = proxyResult.env
@@ -2493,7 +2305,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         for key in proxyEnv.keys.sorted() {
             guard let val = proxyEnv[key] else { continue }
             if let idx = mergedEnv.firstIndex(where: { $0.key == key }) {
-                // Phantom Vault token takes strict priority over plaintext Connections token!
                 if phantomVars.contains(key) {
                     mergedEnv[idx] = (key: key, value: val)
                 }
@@ -2519,8 +2330,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             lines.append("export \(pair.key)='\(escaped)'")
         }
 
-        // Auto-generate sandbox-local `~/.npmrc` when `NPM_TOKEN` is active so `npm` authenticates seamlessly
-        // with the worthless phantom token via Selective MITM on `registry.npmjs.org`!
         let npmrcURL = homeDir.appendingPathComponent(".npmrc")
         if activeKeys.contains("NPM_TOKEN") {
             let npmrcBody = "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n"
@@ -2530,9 +2339,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             try? fm.removeItem(at: npmrcURL)
         }
 
-        // Build dynamic GIT_CONFIG_COUNT entries:
-        // - When GitHub is connected (via Phantom Vault or Connections): wire session-local `boobox-git-cred` helper.
-        // - For CoW Overlay sessions: set `core.checkStat=minimal` + `core.trustctime=false` (~20x faster cold `git status`).
         var gitConfigPairs: [(String, String)] = []
         if activeKeys.contains("GH_TOKEN") || activeKeys.contains("GITHUB_TOKEN") {
             let helperCmd = "!\(gitCredShimURL.path)"
@@ -2556,7 +2362,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         } else {
             lines.append("unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_KEY_1 GIT_CONFIG_VALUE_1 GIT_CONFIG_KEY_2 GIT_CONFIG_VALUE_2 GIT_CONFIG_KEY_3 GIT_CONFIG_VALUE_3 GIT_CONFIG_KEY_4 GIT_CONFIG_VALUE_4 GIT_CONFIG_KEY_5 GIT_CONFIG_VALUE_5")
         }
-        // Explicitly unset any disconnected Connection env vars that are NOT active in Vault or Connections.
         var managedKeys: [String] = []
         for preset in ConnectionsManager.connectionPresets {
             if !activeKeys.contains(preset.envVar) { managedKeys.append(preset.envVar) }
@@ -2573,7 +2378,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
         chmod(envFileURL.path, 0o600)
     }
 
-    /// Refreshes `.boobox-env.sh` + `.boobox-bin/boobox-git-cred` for every currently open macOS sandbox.
     func syncLiveEnvFiles(for sandboxes: [MacSandboxSession], config cfg: BooBoxConfig) {
         for sandbox in sandboxes {
             let effectiveCfg = cfg.applying(overrides: sandbox.overrides)
@@ -2695,7 +2499,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             parts.append(dir)
         }
 
-        // 1. Session-local writable bin dirs FIRST, followed by persistent sandbox tools (`~/boo_box/env`)
         let sessionBins = [
             "\(sessHome)/.boobox-bin",
             "\(sessHome)/.local/bin",
@@ -2716,8 +2519,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // 2. Dynamically inherited host login `$PATH` directories (preserves user's real Mac tool order & versions
-        //    read-only: fnm/nvm active Node, bun, cargo, pyenv, conda, /pkg/env/global/bin, /opt/homebrew/bin, etc.)
         if access.inheritHostPath {
             let inherited = discoveredSafeHostToolchains(config: cfg)
             for dir in inherited.pathDirs {
@@ -2725,7 +2526,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // 3. Fallback well-known host user-managed read-only toolchains (when login shell didn't export them)
         let userPreferredBins = [
             "\(realHome)/.local/bin",
             "\(realHome)/.bun/bin",
@@ -2760,7 +2560,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // Include user-configured extra read-only binary dirs from Settings → Sandbox Access
         for rawPath in access.extraReadPaths {
             let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
@@ -2771,7 +2570,6 @@ final class MacOSSandboxManager: @unchecked Sendable {
             }
         }
 
-        // 4. Remaining host toolchains & Homebrew / system bins
         let candidates = [
             "\(realHome)/.cargo/bin",
             "\(realHome)/go/bin",

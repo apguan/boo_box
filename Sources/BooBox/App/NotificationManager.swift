@@ -2,8 +2,6 @@ import AppKit
 import Foundation
 import UserNotifications
 
-/// Native macOS notification & Dock badge manager for background sandbox/agent activity.
-/// Clicking a notification activates `boo_box` and switches directly to the notifying session tab.
 @MainActor
 final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationManager()
@@ -51,8 +49,6 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         NSApp.dockTile.badgeLabel = unreadCount > 0 ? "\(unreadCount)" : nil
     }
 
-    /// Posts a clickable macOS notification when a background/unfocused tab finishes a long command,
-    /// triggers a bell, emits an agent OSC 9/777 desktop notification, or triggers a proxy security alert.
     func postSessionNotification(
         sessionID: UUID,
         title: String,
@@ -63,7 +59,6 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         guard BooBoxConfigManager.shared.config.general.desktopNotificationsEnabled else { return }
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
 
-        // Rate-limit non-urgent notifications per session (3s cooldown) to prevent agent spam
         let now = Date()
         if !isUrgent, let last = lastNotificationBySession[sessionID], now.timeIntervalSince(last) < 3.0 {
             return
@@ -89,8 +84,6 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         )
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
-
-    // MARK: - UNUserNotificationCenterDelegate
 
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,

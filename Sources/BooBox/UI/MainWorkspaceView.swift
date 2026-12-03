@@ -13,8 +13,6 @@ struct MainWorkspaceView: View {
                 SidebarResizeHandle(store: store, position: .left)
             }
 
-            // Fixed structural slot so toggling/flipping the sidebar never
-            // dismantles or flickers any live Ghostty Metal surface.
             terminalColumn
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -522,8 +520,6 @@ private struct SessionHeaderBar: View {
         }
     }
 
-    // MARK: - Refined Sandbox Header (Unified with Titlebar)
-
     private var sandboxHeader: some View {
         ZStack {
             WindowDragArea()
@@ -655,8 +651,6 @@ private struct SessionHeaderBar: View {
                 .frame(height: 0.5)
         }
     }
-
-    // MARK: - Modern Unmistakable Raw Host Warning Header
 
     private var rawHostHeader: some View {
         ZStack {

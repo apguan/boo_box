@@ -91,6 +91,17 @@ private final class OnboardingWizardState: ObservableObject {
         }
     }
 
+    var detectedGoCLILabels: [String] {
+        var labels: [String] = []
+        for item in discoveredCredentials where selectedCredentialIDs.contains(item.id) && item.usesGoCLIOnMac {
+            if !labels.contains(item.label) { labels.append(item.label) }
+        }
+        for (spec, _) in filledInlineServices where spec.allowedHosts.allSatisfy({ SecretsNetworkConfig.macOSGoCLIHosts.contains($0) }) {
+            if !labels.contains(spec.label) { labels.append(spec.label) }
+        }
+        return labels
+    }
+
     var canStageCustomKey: Bool {
         let env = customEnvVar.trimmingCharacters(in: .whitespacesAndNewlines)
         let hosts = parsedCustomHosts
@@ -327,8 +338,6 @@ private final class OnboardingWizardState: ObservableObject {
     }
 }
 
-/// Streamlined 3-step Initial Setup Assistant tailored for day-to-day agent sandboxing
-/// (download packages & run tools freely inside; never break out onto your Mac).
 struct OnboardingWizardView: View {
     @ObservedObject var store: SessionStore
     @ObservedObject private var configManager = BooBoxConfigManager.shared
@@ -360,11 +369,9 @@ struct OnboardingWizardView: View {
             Divider().opacity(0.6)
             footerBar
         }
-        .frame(width: 620, height: 500)
+        .frame(width: 620, height: 580)
         .onAppear { state.bootstrap() }
     }
-
-    // MARK: - Top Bar (3 simple steps)
 
     private var topBar: some View {
         HStack(spacing: 12) {
@@ -406,8 +413,6 @@ struct OnboardingWizardView: View {
         .background(Color.primary.opacity(0.02))
     }
 
-    // MARK: - Step 1: Welcome
-
     private var welcomeStep: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
@@ -443,7 +448,6 @@ struct OnboardingWizardView: View {
                 )
             }
 
-            // Reassuring day-to-day default + optional internet restriction disclosure
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 9) {
                     Image(systemName: "checkmark.shield.fill")
@@ -489,7 +493,6 @@ struct OnboardingWizardView: View {
                     .fill(Color.primary.opacity(0.035))
             )
 
-            // Quiet CLI tip
             HStack(spacing: 8) {
                 Image(systemName: state.cliInstalled ? "checkmark.circle.fill" : "terminal")
                     .font(.system(size: 13))
@@ -543,8 +546,6 @@ struct OnboardingWizardView: View {
         )
     }
 
-    // MARK: - Step 2: Keys
-
     private var keysStep: some View {
         VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 5) {
@@ -556,7 +557,6 @@ struct OnboardingWizardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // A. Found on this Mac
             if state.isScanningCredentials {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
@@ -619,7 +619,41 @@ struct OnboardingWizardView: View {
                 }
             }
 
-            // B. Direct inline paste rows
+            if !state.keychainCATrusted && !state.detectedGoCLILabels.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.system(size: 13))
+                        .foregroundStyle(vmBlue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Protect Mac Go CLIs (\(state.detectedGoCLILabels.joined(separator: ", ")))")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text("macOS Go binaries ignore env certs. Trust boo_box's local cert once (Touch ID) so they use fake tokens too.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Button(state.caBusy ? "Waiting…" : "Trust Cert…") { state.trustLocalCA() }
+                        .controlSize(.small)
+                        .disabled(state.caBusy)
+                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(vmBlue.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(vmBlue.opacity(0.24), lineWidth: 1)
+                        )
+                )
+            }
+
+            if let msg = state.caStatusMessage, !state.showHowKeysWork {
+                Text(msg)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(state.caStatusIsError ? .red : mintAccent)
+            }
+
             VStack(alignment: .leading, spacing: 7) {
                 Text("Add other keys (optional)")
                     .font(.system(size: 12, weight: .semibold))
@@ -651,7 +685,6 @@ struct OnboardingWizardView: View {
                 .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.03)))
             }
 
-            // C. Staged custom keys
             if !state.customKeys.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(state.customKeys) { item in
@@ -680,7 +713,6 @@ struct OnboardingWizardView: View {
                 }
             }
 
-            // D. Compact disclosures (Custom key / 1Password + How protection works)
             HStack(spacing: 16) {
                 Button {
                     state.showCustomKeyForm.toggle()
@@ -807,8 +839,6 @@ struct OnboardingWizardView: View {
         return raw
     }
 
-    // MARK: - Step 3: Ready
-
     private var readyStep: some View {
         let activeVaultCount = configManager.config.secretsNetwork.secrets.filter { $0.enabled }.count
         return VStack(alignment: .leading, spacing: 18) {
@@ -918,8 +948,6 @@ struct OnboardingWizardView: View {
         .frame(maxWidth: .infinity)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.025)))
     }
-
-    // MARK: - Footer
 
     private var footerBar: some View {
         HStack(spacing: 10) {

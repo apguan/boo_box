@@ -2,8 +2,6 @@ import AppKit
 import Foundation
 import Security
 
-// MARK: - Curated 1-Click Catalog Definitions
-
 struct ConnectionPreset: Identifiable, Sendable {
     let id: String
     let name: String
@@ -21,13 +19,6 @@ enum MCPTransport: Sendable {
     case remoteHTTP(url: String, authHeaderEnvVar: String? = nil)
     case stdio(command: String, args: [String], envVar: String? = nil)
 
-    var badgeLabel: String {
-        switch self {
-        case .remoteHTTP(_, nil): return "OAuth HTTP"
-        case .remoteHTTP(_, _?): return "HTTP + Token"
-        case .stdio: return "Local Stdio"
-        }
-    }
 }
 
 struct MCPPreset: Identifiable, Sendable {
@@ -80,10 +71,6 @@ enum MCPAgentTarget: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-// MARK: - Connections & Multi-Agent MCP Manager
-
-/// Unified Keychain-backed account token manager (`dev.boo-box.connections`, zero plaintext in `config.json`)
-/// plus 1-click host CLI auto-import and non-destructive multi-agent MCP server synchronization.
 final class ConnectionsManager: @unchecked Sendable {
     static let shared = ConnectionsManager()
 
@@ -94,8 +81,6 @@ final class ConnectionsManager: @unchecked Sendable {
     private init() {
         self.realHome = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path
     }
-
-    // MARK: - Curated Built-In Catalogs
 
     static let connectionPresets: [ConnectionPreset] = [
         ConnectionPreset(
@@ -407,17 +392,10 @@ final class ConnectionsManager: @unchecked Sendable {
         connectionPresets.first { $0.id == id }
     }
 
-    static func connectionPreset(id: String) -> ConnectionPreset? {
-        connectionPresets.first { $0.id == id }
-    }
 
     static func mcpPreset(id: String) -> MCPPreset? {
         mcpPresets.first { $0.id == id }
     }
-
-    // MARK: - Host-Only Vault Token Storage (~/boo_box/vault/connections.json, 0700/0600, Seatbelt-denied)
-    // Stored outside config.json and outside legacy login Keychain so ad-hoc signed rebuilds/auto-updates
-    // and `boo setup-github` CLI never hang on macOS SecurityAgent Keychain ACL prompts.
 
     private static let vaultLock = NSLock()
 
@@ -478,8 +456,6 @@ final class ConnectionsManager: @unchecked Sendable {
         guard map.removeValue(forKey: connectionID) != nil else { return }
         try? writeVaultMapLocked(map)
     }
-    /// Resolves enabled Keychain-backed connection tokens for injection into a sandbox's `0600` `.boobox-env.sh`.
-    /// Respects per-sandbox `secretAccessMode == .none` (withholds all tokens in untrusted/zero-secret tabs).
     func resolvedSandboxEnvEntries(config cfg: BooBoxConfig, overrides: SandboxOverrideConfig) -> [(key: String, value: String)] {
         guard overrides.secretAccessMode != .none else { return [] }
         var out: [(key: String, value: String)] = []
@@ -501,10 +477,6 @@ final class ConnectionsManager: @unchecked Sendable {
         return out
     }
 
-    // MARK: - 1-Click Host CLI Auto-Import & GitHub Setup
-
-    /// Imports an existing host CLI credential directly into macOS Keychain (`dev.boo-box.connections`).
-    /// Returns `(token, label)` on success.
     func importFromHostCLI(connectionID: String) throws -> (token: String, label: String) {
         switch connectionID {
         case "github":
@@ -520,8 +492,6 @@ final class ConnectionsManager: @unchecked Sendable {
         }
     }
 
-    /// Ensures host `~/.gitconfig` has `user.name`, `user.email`, and `gh auth setup-git` wired so
-    /// HTTPS `git push` / `git pull` automatically authenticate with `GH_TOKEN` inside every sandbox.
     func configureHostGitForGitHub(token: String) -> String? {
         let ghBin = resolveBinary("gh")
         var loginLabel: String? = nil
@@ -556,10 +526,6 @@ final class ConnectionsManager: @unchecked Sendable {
             }
         }
 
-        // Wire host ~/.gitconfig with a sandbox-aware GitHub credential helper:
-        // - Inside any boo_box sandbox (even already-open shells without GH_TOKEN in env), delegates to
-        //   `$HOME/.boobox-bin/boobox-git-cred` which live-sources `$HOME/.boobox-env.sh`.
-        // - On the real host Mac, falls back to `gh auth git-credential` identically to `gh auth setup-git`.
         let helperFallback = ghBin.map { "exec \($0) auth git-credential \"$@\"" } ?? "exit 0"
         let helperCmd = "!/bin/sh -c 'if [ -x \"$HOME/.boobox-bin/boobox-git-cred\" ]; then exec \"$HOME/.boobox-bin/boobox-git-cred\" \"$@\"; else \(helperFallback); fi' --"
         for host in ["https://github.com", "https://gist.github.com"] {
@@ -633,8 +599,6 @@ final class ConnectionsManager: @unchecked Sendable {
         throw NSError(domain: "BooBox.Connections", code: -9, userInfo: [NSLocalizedDescriptionKey: "No access_token found in ~/.fly/config.yml."])
     }
 
-    // MARK: - Multi-Agent MCP Detection & 1-Click Install / Remove
-
     func detectInstalledAgents() -> [MCPAgentTarget] {
         let fm = FileManager.default
         return MCPAgentTarget.allCases.filter { agent in
@@ -693,7 +657,6 @@ final class ConnectionsManager: @unchecked Sendable {
         }
     }
 
-    /// Installs `preset` non-destructively into all specified `agents` (preserving every existing setting & OAuth state).
     func installMCP(_ preset: MCPPreset, into agents: [MCPAgentTarget]) throws {
         let targets = agents.isEmpty ? detectInstalledAgents() : agents
         let finalTargets = targets.isEmpty ? [.omp] : targets
@@ -702,7 +665,6 @@ final class ConnectionsManager: @unchecked Sendable {
         }
     }
 
-    /// Removes `preset` cleanly from all specified `agents` without touching unrelated entries.
     func removeMCP(_ preset: MCPPreset, from agents: [MCPAgentTarget]) throws {
         let targets = agents.isEmpty ? MCPAgentTarget.allCases : agents
         for agent in targets {
@@ -739,7 +701,6 @@ final class ConnectionsManager: @unchecked Sendable {
                 entry["command"] = cmd
                 entry["args"] = args
             }
-            // Re-enable cleanly if previously disabled (e.g. OMP's `"enabled": false`)
             if entry["enabled"] != nil {
                 entry["enabled"] = true
             }
@@ -853,8 +814,6 @@ final class ConnectionsManager: @unchecked Sendable {
         return out.joined(separator: "\n")
     }
 
-    // MARK: - Subprocess & Binary Helpers
-
     func resolveBinary(_ name: String) -> String? {
         let fm = FileManager.default
         let dirs = [
@@ -871,7 +830,6 @@ final class ConnectionsManager: @unchecked Sendable {
             let p = "\(dir)/\(name)"
             if fm.isExecutableFile(atPath: p) { return p }
         }
-        // Check latest fnm node bin for npm-installed CLIs (omp, claude, codex, opencode, gemini)
         for fnmRoot in [
             "\(realHome)/.local/share/fnm/node-versions",
             "\(realHome)/Library/Application Support/fnm/node-versions",

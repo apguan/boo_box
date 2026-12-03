@@ -15,14 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
-        // Ensure config.json + Ghostty override exist BEFORE GhosttyRuntime starts
         let configManager = BooBoxConfigManager.shared
-        // Start host-side secret vault / egress proxy sidecar before launching sessions
         _ = SecretsVaultManager.shared.startIfNeeded()
 
-        // Schedule automatic GitHub update checks from `apguan/boo_box` if enabled in Settings
         UpdateManager.shared.startIfEnabled()
-        // Configure clickable macOS desktop notifications for background sessions
         NotificationManager.shared.setup()
 
         do {
@@ -82,7 +78,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         createMainWindow(store: sessionStore)
         didFinishLaunching = true
 
-        // Start local Unix domain socket IPC server (`~/boo_box/run/app.sock`) for <1 ms `boo` CLI handoff
         let ipc = AppIPCServer { [weak self] message in
             Task { @MainActor [weak self] in
                 self?.handleIPCMessage(message)
@@ -91,18 +86,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ipc.start()
         self.ipcServer = ipc
 
-        // 1. Process any folder / boobox:// URLs delivered before didFinishLaunching
         if !pendingIncomingURLs.isEmpty {
             let queued = pendingIncomingURLs
             pendingIncomingURLs.removeAll()
             handleIncomingURLs(queued)
         }
 
-        // 2. Process direct CLI arguments (`--dir <path>`, `--no-env`, `--scratch`)
         handleCommandLineArguments()
 
-        // 3. Restore previously open sessions (reattaching straight to live `booboxd` shells/agents!)
-        //    or create a fresh default scratch tab if none were restored and no CLI target was passed.
         DispatchQueue.main.async { [weak self] in
             guard let self, let store = self.store else { return }
             if !self.handledStartupTarget && store.sessions.isEmpty && store.cloningProjectName == nil {
@@ -113,7 +104,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             store.refreshSavedMacSessions()
             store.syncLiveSandboxEnvironments()
-            // Present interactive Setup Assistant automatically on first run (skippable, re-openable anytime)
             let skipOnboarding = ProcessInfo.processInfo.environment["BOOBOX_SKIP_ONBOARDING"] == "1"
             let forceStep = ProcessInfo.processInfo.environment["BOOBOX_FORCE_ONBOARDING_STEP"] != nil
             if (!BooBoxConfigManager.shared.config.general.hasCompletedInitialSetup && !skipOnboarding) || forceStep {
@@ -278,7 +268,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let preserveDetached = (store?.hasLiveDaemonPanes == true)
             && BooBoxConfigManager.shared.config.general.persistentSessionsEnabled
         store?.shutdownAll(preserveDaemonPanes: preserveDetached)
-        // Keep boobox-proxy alive across restarts/auto-updates when detached booboxd agents are still running!
         if !preserveDetached {
             SecretsVaultManager.shared.stop()
         }
@@ -298,7 +287,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             settings.close()
         }
     }
-    // MARK: - Window Setup
 
     private func createMainWindow(store: SessionStore) {
         let rootView = MainWorkspaceView(store: store)
@@ -324,12 +312,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.mainWindow = window
     }
 
-    // MARK: - Menu Bar & Shortcuts
-
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
-        // App menu
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "boo_box")
         appMenu.addItem(withTitle: "About boo_box", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
@@ -349,7 +334,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        // Session menu
         let sessionMenuItem = NSMenuItem()
         let sessionMenu = NSMenu(title: "Session")
         sessionMenu.addItem(.sectionHeader(title: "Sandboxed"))
@@ -389,7 +373,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sessionMenuItem.submenu = sessionMenu
         mainMenu.addItem(sessionMenuItem)
 
-        // Edit menu
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Copy", action: #selector(TerminalSurfaceView.copy(_:)), keyEquivalent: "c")
@@ -405,7 +388,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
-        // View / Sidebar menu
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
         viewMenu.addItem(withTitle: "Toggle Sidebar", action: #selector(toggleSidebar(_:)), keyEquivalent: "b")
@@ -430,7 +412,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
-        // Window menu
         let windowMenuItem = NSMenuItem()
         let windowMenu = NSMenu(title: "Window")
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -441,8 +422,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         NSApp.mainMenu = mainMenu
     }
-
-    // MARK: - Actions
 
     @objc private func newSandboxSession(_ sender: Any?) {
         store?.newSession(mode: .sandbox)
@@ -603,8 +582,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 }
-
-// MARK: - Local Unix Domain Socket IPC (`~/boo_box/run/app.sock`)
 
 private struct AppIPCMessage: Decodable, Sendable {
     let op: String

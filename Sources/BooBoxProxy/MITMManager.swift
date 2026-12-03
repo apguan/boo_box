@@ -7,15 +7,9 @@ import NIOSSL
 import SwiftASN1
 import X509
 
-// MARK: - Client Transport Abstraction (Plain TCP FD vs In-Memory BoringSSL TLS)
-
 protocol ClientTransport: AnyObject, Sendable {
-    /// Reads up to `maxBytes` plaintext bytes, waiting up to `timeoutMs` if no data is buffered.
-    /// Returns empty `Data` on clean EOF, `nil` on timeout or fatal I/O error.
     func read(maxBytes: Int, timeoutMs: Int32) -> Data?
-    /// Writes all plaintext bytes to the peer (encrypting if TLS).
     func writeAll(_ data: Data) -> Bool
-    /// Closes the transport cleanly (sending TLS close_notify if applicable).
     func close()
 }
 
@@ -76,8 +70,6 @@ final class RawFDTransport: ClientTransport, @unchecked Sendable {
     }
 }
 
-/// Pure in-memory BoringSSL TLS 1.2/1.3 server stream layered directly on an accepted POSIX socket FD
-/// via `NIOEmbedded.EmbeddedChannel` + `NIOSSLServerHandler`. Zero macOS Keychain calls.
 final class MITMTLSTransport: ClientTransport, @unchecked Sendable {
     private let fd: Int32
     private let channel: EmbeddedChannel
@@ -90,7 +82,6 @@ final class MITMTLSTransport: ClientTransport, @unchecked Sendable {
         self.fd = fd
         self.channel = EmbeddedChannel()
         try self.channel.pipeline.syncOperations.addHandler(NIOSSLServerHandler(context: sslContext))
-        // Activate channel so NIOSSLServerHandler enters server handshake state
         let dummyAddr = try SocketAddress(ipAddress: "127.0.0.1", port: 443)
         try self.channel.connect(to: dummyAddr).wait()
         if !initialWireBytes.isEmpty {
@@ -206,8 +197,6 @@ final class MITMTLSTransport: ClientTransport, @unchecked Sendable {
     }
 }
 
-// MARK: - Local Per-Machine Root CA & Selective Leaf Cert Minting
-
 final class MITMManager: @unchecked Sendable {
     private struct CachedHostContext {
         let context: NIOSSLContext
@@ -265,7 +254,6 @@ final class MITMManager: @unchecked Sendable {
                 let (k, c, pem) = try Self.generateRootCA()
                 try k.pemRepresentation.write(toFile: keyPath, atomically: true, encoding: .utf8)
                 chmod(keyPath, 0o600)
-                // Exclude private CA key from Time Machine backups
                 var keyURL = URL(fileURLWithPath: keyPath)
                 var resVals = URLResourceValues()
                 resVals.isExcludedFromBackup = true
@@ -283,7 +271,6 @@ final class MITMManager: @unchecked Sendable {
             }
         }
 
-        // Always keep merged CA bundle (/etc/ssl/cert.pem + local CA) up to date
         let systemRoots = (try? String(contentsOfFile: "/etc/ssl/cert.pem", encoding: .utf8)) ?? ""
         let mergedBundle = systemRoots + "\n# boo_box Local Proxy CA\n" + finalCertPEM + "\n"
         try? mergedBundle.write(toFile: bundlePath, atomically: true, encoding: .utf8)
@@ -334,8 +321,6 @@ final class MITMManager: @unchecked Sendable {
         return (key, cert, pem)
     }
 
-    /// Returns (and caches in RAM) a BoringSSL `NIOSSLContext` with an on-the-fly ECDSA leaf cert
-    /// signed by our local CA for `host`. Includes AKI + SKI + SAN for OpenSSL 3 / Python 3.14 / macOS compliance.
     func sslContext(for host: String) throws -> NIOSSLContext {
         let keyHost = host.lowercased()
         let now = Date()

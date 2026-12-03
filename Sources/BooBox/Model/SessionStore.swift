@@ -11,26 +11,13 @@ enum SidebarPosition: String, CaseIterable, Sendable {
         self == .left ? .right : .left
     }
 
-    var label: String {
-        switch self {
-        case .left: "Left"
-        case .right: "Right"
-        }
-    }
 }
 
 enum SessionMode: String, Codable, Equatable, Sendable {
-    case sandbox    // Default: Native macOS Seatbelt sandbox persisted in ~/boo_box/sessions/<id>/
-    case linuxVM    // Private VM: Clean ephemeral arm64 Linux 6.18 microVM (zero Mac files, wiped on close)
-    case rawHost    // Unsandboxed host macOS shell
+    case sandbox
+    case linuxVM
+    case rawHost
 
-    var shortBadge: String {
-        switch self {
-        case .sandbox: "BOX"
-        case .linuxVM: "VM"
-        case .rawHost: "RAW"
-        }
-    }
 
     var label: String {
         switch self {
@@ -50,8 +37,8 @@ enum SessionMode: String, Codable, Equatable, Sendable {
 }
 
 enum SplitAxis: Sendable {
-    case horizontal // side-by-side (left | right)
-    case vertical   // stacked (top / bottom)
+    case horizontal
+    case vertical
 }
 
 @MainActor
@@ -64,7 +51,6 @@ final class TerminalPane: ObservableObject, Identifiable {
     @Published var progress: TerminalProgress?
     @Published var hasExited: Bool = false
     @Published var isFocused: Bool = false
-    /// Non-nil when this pane's shell/sandbox runs inside detached `booboxd`.
     var daemonPaneID: String?
 
     var onBell: (() -> Void)?
@@ -246,7 +232,6 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     var vmSocketPath: String?
     var attachBinaryPath: String?
-    // Mirrored from focused pane for clean SwiftUI sidebar updates
     @Published private(set) var focusedTitle: String = ""
     @Published private(set) var focusedPwd: String?
     @Published private(set) var activeProgress: TerminalProgress?
@@ -508,8 +493,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    // MARK: - Session Management
-
     @discardableResult
     func newSession(mode: SessionMode = .sandbox, workingDirectory: String? = nil) -> TerminalSession? {
         let sessionID = UUID()
@@ -536,7 +519,6 @@ final class SessionStore: ObservableObject {
         case .sandbox:
             return createScratchMacSandboxSession(sequenceNumber: seq)
         case .linuxVM:
-            // Isolated Apple Silicon arm64 Linux 6.18 microVM. Never falls back to host shell.
             let vm: SandboxVM
             let attachBinary: URL
             let fromWarmPool: Bool
@@ -636,8 +618,6 @@ final class SessionStore: ObservableObject {
     }
 
 
-    // MARK: - Explicit Opt-In Pinned Folders (Never Auto-Pinned)
-
     func isFolderPinned(_ path: String) -> Bool {
         let resolved = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath().path
         return pinnedFolderPaths.contains(resolved)
@@ -704,8 +684,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    /// Immediately adopts a session already APFS-cloned by `boo` CLI (0ms extra wait!)
-    /// and stages a clean background template snapshot so future `⌘T` presses clone fresh copies.
     func adoptReadyProjectSession(
         id: UUID,
         displayName: String,
@@ -814,7 +792,6 @@ final class SessionStore: ObservableObject {
         let useDaemon = BooBoxConfigManager.shared.config.general.persistentSessionsEnabled
         let existingNames = Set(sessions.map(\.displayTitle) + savedMacSessions.map { $0.sandbox.name })
 
-        // Debounce progress banner by 250ms so ~20 ms CoW overlay mounts never flash a "Cloning..." spinner
         pendingProjectOpenID = sessionID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self, self.pendingProjectOpenID == sessionID else { return }
@@ -881,8 +858,6 @@ final class SessionStore: ObservableObject {
         alert.runModal()
     }
 
-    // MARK: - Native macOS Sandboxed Sessions (~/boo_box/sessions/<id>/)
-
     @discardableResult
     func resumeSavedMacSession(_ sandbox: MacSandboxSession) -> TerminalSession? {
         savedMacSessions.removeAll { $0.id == sandbox.id }
@@ -919,7 +894,6 @@ final class SessionStore: ObservableObject {
         let daemonPaneID: String?
     }
 
-    /// Prepares daemon PTY pane + proxy policy off the main thread so opening/splitting/resuming never blocks UI.
     private nonisolated static func prepareSandboxLaunch(
         for sandbox: MacSandboxSession,
         cwd: String,
@@ -1083,7 +1057,6 @@ final class SessionStore: ObservableObject {
 
     func deleteSavedMacSession(_ sandbox: MacSandboxSession) {
         guard confirmPermanentSessionDeletion(name: sandbox.name, shortID: sandbox.shortID, isOverlay: sandbox.isOverlay) else { return }
-        // Instant UI removal + atomic POSIX rename to .trash-* + background deletion (0 ms UI hang)
         savedMacSessions.removeAll { $0.id == sandbox.id }
         MacOSSandboxManager.shared.deleteSessionDir(sandbox)
     }
@@ -1166,8 +1139,6 @@ final class SessionStore: ObservableObject {
             }
         }
     }
-    /// Copies one or more user-selected host files or project folders into an existing sandbox's isolated
-    /// workspace (host originals are never touched; runs off-main with APFS `clonefile` when same volume).
     func copyFilesIntoSession(_ id: UUID) {
         guard let session = sessions.first(where: { $0.id == id }),
               let sb = session.macSandbox else { return }
@@ -1194,7 +1165,6 @@ final class SessionStore: ObservableObject {
             for rawURL in sources {
                 let srcURL = rawURL.resolvingSymlinksInPath()
                 let p = srcURL.path
-                // Refuse dangerous root / home / boo_box recursive copies
                 if p == "/" || p == "/Users" || p == realHome || p == booboxRoot || p.hasPrefix(booboxRoot + "/") {
                     firstError = NSError(domain: "BooBox.Copy", code: -1, userInfo: [
                         NSLocalizedDescriptionKey: "Refusing to copy '\(srcURL.lastPathComponent)' (protected system or boo_box root folder)."
@@ -1211,7 +1181,6 @@ final class SessionStore: ObservableObject {
                     dstURL = workspaceDir.appendingPathComponent(candidate)
                     suffix += 1
                 }
-                // Fast zero-copy APFS clonefile first (instant on APFS clones/scratch); clean copyItem fallback on NFS overlay
                 if clonefile(srcURL.path, dstURL.path, 0) == 0 {
                     copiedNames.append(dstURL.lastPathComponent)
                 } else {
@@ -1294,13 +1263,11 @@ final class SessionStore: ObservableObject {
         guard let session = sessions.first(where: { $0.id == id }),
               session.mode == .linuxVM else { return }
 
-        // Tear down all current panes + old VM
         session.destroyAllPanes()
         MicroVMManager.shared.destroyVM(for: id)
         session.vmState = .booting
         session.bootTimeMs = nil
 
-        // Boot brand-new APFS-cloned Private VM for this session
         let vm: SandboxVM
         let attachBinary: URL
         let fromWarmPool: Bool
@@ -1403,11 +1370,9 @@ final class SessionStore: ObservableObject {
         if let sb = removed.macSandbox {
             DaemonClient.shared.killSession(sb.shortID)
             SecretsVaultManager.shared.unregisterSession(sb.shortID)
-            // Keep persisted session directory if files were saved in workspace/; auto-delete if empty.
             if MacOSSandboxManager.shared.workspaceFileCount(for: sb) == 0 {
                 MacOSSandboxManager.shared.deleteSessionDir(sb)
             } else if sb.isOverlay {
-                // Unmount CoW overlay cleanly while preserving .overlay/upper + whiteouts for instant PAST resume
                 DispatchQueue.global(qos: .utility).async {
                     OverlayClient.shared.unmount(sessionID: sb.shortID, mountPoint: sb.workspaceDir.path)
                 }
@@ -1496,8 +1461,6 @@ final class SessionStore: ObservableObject {
         let adjusted = destinationIndex > sourceIndex ? destinationIndex - 1 : destinationIndex
         sessions.insert(item, at: min(max(adjusted, 0), sessions.count))
     }
-
-    // MARK: - Split Management
 
     func splitFocusedPane(direction: SplitDirection) {
         guard let session = selectedSession,
@@ -1635,8 +1598,6 @@ final class SessionStore: ObservableObject {
         stageView.focusSurface(target.surfaceView)
     }
 
-    // MARK: - Sidebar Configuration
-
     func toggleSidebarPosition() {
         sidebarPosition = sidebarPosition.toggled
         refocusActiveTerminal()
@@ -1674,8 +1635,6 @@ final class SessionStore: ObservableObject {
         onThemeBackgroundChanged?(themeBackground)
     }
 
-    /// Immediately refreshes `.boobox-env.sh` and `boobox-git-cred` across every open macOS sandbox
-    /// so newly connected/disconnected Keychain tokens take effect on the very next command (`preexec`).
     func syncLiveSandboxEnvironments() {
         let activeSandboxes = sessions.compactMap { $0.mode == .sandbox ? $0.macSandbox : nil }
         guard !activeSandboxes.isEmpty else { return }
@@ -1684,8 +1643,6 @@ final class SessionStore: ObservableObject {
             MacOSSandboxManager.shared.syncLiveEnvFiles(for: activeSandboxes, config: cfg)
         }
     }
-
-    // MARK: - Command Palette (`⌘P`)
 
     func toggleCommandPalette() {
         isCommandPaletteOpen.toggle()
@@ -1699,8 +1656,6 @@ final class SessionStore: ObservableObject {
         isCommandPaletteOpen = false
         refocusActiveTerminal()
     }
-
-    // MARK: - In-Terminal Find (`⌘F` / `⌘G` / `⇧⌘G`) Powered by libghostty
 
     func openTerminalSearch(initialNeedle: String? = nil, fromGhosttyAction: Bool = false) {
         guard let surfaceView = selectedSession?.focusedPane?.surfaceView else { return }
@@ -1755,8 +1710,6 @@ final class SessionStore: ObservableObject {
         }
     }
 
-    // MARK: - 1-Click Proxy Blocked-Domain / Leak Toast Actions
-
     func allowBlockedDomainForSession(_ domain: String, sessionID: UUID) {
         let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty,
@@ -1790,8 +1743,6 @@ final class SessionStore: ObservableObject {
         session.pendingProxyAlert = nil
     }
 
-    // MARK: - Open Session Persistence & Detached Reattach (`booboxd`)
-
     var hasLiveDaemonPanes: Bool {
         sessions.contains { s in
             s.rootNode.allPanes.contains { $0.daemonPaneID != nil }
@@ -1819,7 +1770,7 @@ final class SessionStore: ObservableObject {
                     rawWorkingDirectory: s.focusedPane?.pwd ?? NSHomeDirectory()
                 )
             case .linuxVM:
-                return nil // Ephemeral Linux VMs always boot clean
+                return nil
             }
         }
         let state = PersistedWorkspaceState(sessions: entries, selectedSessionID: selectedSessionID)
@@ -1907,8 +1858,6 @@ final class SessionStore: ObservableObject {
         MicroVMManager.shared.shutdownAll()
     }
 
-    // MARK: - Live Daemon Busy-Status & Proxy Alert Monitors
-
     private func startLiveMonitors() {
         monitorTimer?.invalidate()
         monitorTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -1921,7 +1870,6 @@ final class SessionStore: ObservableObject {
     private func pollLiveStatusOnce() {
         guard !sessions.isEmpty else { return }
 
-        // 1. Poll `booboxd` for live foreground running command status per detached sandbox tab
         if hasLiveDaemonPanes {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let panes = DaemonClient.shared.listPanes()
@@ -1948,7 +1896,6 @@ final class SessionStore: ObservableObject {
             }
         }
 
-        // 2. Poll `boobox-proxy` incrementally for blocked-domain and secret-leak events
         if SecretsVaultManager.shared.currentProxyPort != nil {
             let since = lastProxyEventSeq
             SecretsVaultManager.shared.fetchAuditEventsSince(since) { [weak self] events in
@@ -1986,8 +1933,6 @@ final class SessionStore: ObservableObject {
         let unread = sessions.filter { $0.hasUnreadBell && $0.id != selectedSessionID }.count
         NotificationManager.shared.updateDockBadge(unreadCount: unread)
     }
-
-    // MARK: - Internal Helpers
 
     private func attachPaneHandlers(_ pane: TerminalPane, in session: TerminalSession) {
         pane.onBell = { [weak self, weak session] in
@@ -2029,7 +1974,6 @@ final class SessionStore: ObservableObject {
             guard let self, let session else { return }
             session.isRunningCommand = false
             session.runningProcessName = nil
-            // Notify on unfocused/background commands that ran at least 5 seconds
             let secs = Double(durationNs) / 1_000_000_000.0
             let isBackground = (self.selectedSessionID != session.id) || !NSApp.isActive
             if secs >= 5.0 && isBackground {

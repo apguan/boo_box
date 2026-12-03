@@ -1,25 +1,6 @@
 import Darwin
 import Foundation
 
-// boobox-proxy (v2) — Hardened host-side secret-injecting, Selective-MITM & egress-filtering proxy sidecar.
-//
-// Security invariants:
-// 1. Strict cryptographic per-session auth: EVERY request must authenticate via a registered
-//    `proxyToken` (in `Proxy-Authorization` or `/t/<proxyToken>/upstream/...`). Missing/unknown
-//    tokens return `407 Proxy Authentication Required` — zero unauthenticated `"global"` fallback.
-// 2. Unique per-session phantom tokens (`bbx_ph_...`): Tab A's phantom never works in Tab B and is
-//    revoked when Tab A closes. Cross-tab or wrong-host phantom use is hard-blocked (`403 leak_blocked`).
-// 3. Selective Per-Host TLS MITM: `CONNECT host:443` terminates TLS in pure host RAM (BoringSSL via
-//    NIOSSL + local ECDSA CA, zero macOS Keychain calls) ONLY when `host` is in that session's
-//    secret-bound `mitmHosts`; all other HTTPS traffic stays raw passthrough `CONNECT`.
-//    Inside MITM tunnels, upstream host is strictly pinned to the `CONNECT` target (no Host smuggling).
-// 4. SSRF & Redirect protection: Post-DNS IP filtering blocks loopback/RFC1918/link-local/CGNAT/ULA/
-//    cloud-metadata IPv4+IPv6 ranges before connect; external `CONNECT` is restricted to port 443;
-//    automatic HTTP 3xx redirects are disabled so real auth headers never leak across origins.
-// 5. Byte-level chunk-overlap response scrubbing prevents real secrets from leaking across TCP chunk splits.
-
-// MARK: - Protocol Models
-
 struct ProxySecretSpec: Codable, Sendable {
     let envVar: String
     let phantomToken: String
@@ -29,18 +10,18 @@ struct ProxySecretSpec: Codable, Sendable {
 
 struct ProxyConfigPayload: Codable, Sendable {
     let op: String
-    let egressMode: String?                 // "full" | "allowlist" | "offline"
+    let egressMode: String?
     let allowedDomains: [String]?
     let secrets: [ProxySecretSpec]?
     let selectiveMITMEnabled: Bool?
     let mitmHosts: [String]?
     let sessionId: String?
     let proxyToken: String?
-    let extraAllowedDomains: [String]?      // per-session additional domains
-    let allowedSecretEnvVars: [String]?     // nil = inherit all; [] = 0 secrets; [...] = subset
-    let blockLocalNetwork: Bool?            // per-session localhost/LAN deny
-    let sessionMitmHosts: [String]?         // per-session MITM-eligible hosts (e.g. Linux VM vs macOS)
-    let sessionSecrets: [ProxySecretSpec]?  // per-session unique phantom tokens
+    let extraAllowedDomains: [String]?
+    let allowedSecretEnvVars: [String]?
+    let blockLocalNetwork: Bool?
+    let sessionMitmHosts: [String]?
+    let sessionSecrets: [ProxySecretSpec]?
     let sinceSeq: UInt64?
 }
 
@@ -60,7 +41,7 @@ struct ProxyAuditEvent: Codable, Sendable {
     let sessionId: String
     let method: String
     let host: String
-    let decision: String            // "allowed" | "blocked" | "secret_injected" | "leak_blocked"
+    let decision: String
     let reason: String
 }
 
@@ -71,14 +52,10 @@ struct EffectiveSessionSnapshot: Sendable {
     let blockLocalNetwork: Bool
     let selectiveMITMEnabled: Bool
     let mitmHosts: [String]
-    /// Secrets active for THIS session (with this session's unique phantom tokens).
     let sessionSecrets: [ProxySecretSpec]
-    /// All known phantom tokens across all sessions/global (for cross-tab leak detection).
-    let allKnownPhantoms: [String: String]  // phantomToken -> envVar
+    let allKnownPhantoms: [String: String]
     let allowedSecretEnvVars: Set<String>?
 }
-
-// MARK: - Thread-Safe Policy & Audit Store
 
 final class ProxyState: @unchecked Sendable {
     private let lock = NSLock()
@@ -87,8 +64,8 @@ final class ProxyState: @unchecked Sendable {
     private var globalSecrets: [ProxySecretSpec] = []
     private var selectiveMITMEnabled: Bool = true
     private var globalMitmHosts: [String] = []
-    private var sessionTokens: [String: String] = [:]          // proxyToken -> sessionId
-    private var sessionPolicies: [String: SessionPolicy] = [:] // sessionId -> policy
+    private var sessionTokens: [String: String] = [:]
+    private var sessionPolicies: [String: SessionPolicy] = [:]
     private var events: [ProxyAuditEvent] = []
     private var nextSeq: UInt64 = 1
     private let maxEvents = 500
@@ -120,7 +97,6 @@ final class ProxyState: @unchecked Sendable {
         sessionSecrets: [ProxySecretSpec]?
     ) {
         lock.lock()
-        // Remove any previous token for this sessionId if rotated
         sessionTokens = sessionTokens.filter { $0.value != sessionId }
         sessionTokens[proxyToken] = sessionId
         sessionPolicies[sessionId] = SessionPolicy(
@@ -142,8 +118,6 @@ final class ProxyState: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Strict token authentication from `Proxy-Authorization: Basic <base64(sid:proxyToken)>`.
-    /// Returns `nil` when missing or invalid (never falls back to `"global"` or unverified username).
     func authenticateProxyAuthHeader(_ value: String?) -> String? {
         guard let value else { return nil }
         let parts = value.split(separator: " ", maxSplits: 1)
@@ -176,7 +150,6 @@ final class ProxyState: @unchecked Sendable {
         let activeSecrets = pol.sessionSecrets.isEmpty ? globalSecrets : pol.sessionSecrets
         let effectiveMitmHosts = pol.mitmHosts ?? globalMitmHosts
 
-        // Track every known phantom token across global + all active sessions so cross-tab theft is caught
         var knownPhantoms: [String: String] = [:]
         for s in globalSecrets where !s.phantomToken.isEmpty {
             knownPhantoms[s.phantomToken] = s.envVar
@@ -234,8 +207,6 @@ final class ProxyState: @unchecked Sendable {
     }
 }
 
-// MARK: - Host, SSRF IP & Secret Matching
-
 private func normalizeHost(_ raw: String) -> String {
     var h = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if h.hasPrefix("[") {
@@ -244,7 +215,6 @@ private func normalizeHost(_ raw: String) -> String {
         }
     } else if let firstColon = h.firstIndex(of: ":"),
               firstColon == h.lastIndex(of: ":") {
-        // Only strip `:port` when there is a single colon (IPv4 / hostname); preserve raw IPv6 literals like `::1` or `fd00:ec2::254`!
         h = String(h[..<firstColon])
     }
     while h.hasSuffix(".") { h.removeLast() }
@@ -264,8 +234,8 @@ private func hostMatches(_ host: String, patterns: [String]) -> Bool {
         guard !pat.isEmpty else { continue }
         if pat == target { return true }
         if pat.hasPrefix("*.") {
-            let suffix = String(pat.dropFirst(1)) // ".example.com"
-            let apex = String(pat.dropFirst(2))   // "example.com"
+            let suffix = String(pat.dropFirst(1))
+            let apex = String(pat.dropFirst(2))
             if target == apex || target.hasSuffix(suffix) {
                 return true
             }
@@ -284,23 +254,20 @@ private func isBlockedMetadataHost(_ host: String) -> Bool {
         || h == "metadata.goog"
 }
 
-/// Checks whether a raw IPv4 address (host byte order) is non-public (loopback, RFC1918, link-local/metadata,
-/// CGNAT/Alibaba metadata, multicast, or unspecified).
 private func isForbiddenIPv4(_ ipHostOrder: UInt32, allowLoopback: Bool) -> Bool {
     let a = (ipHostOrder >> 24) & 0xFF
     let b = (ipHostOrder >> 16) & 0xFF
-    if a == 0 { return true }                               // 0.0.0.0/8
-    if a == 127 { return !allowLoopback }                   // 127.0.0.0/8 loopback
-    if a == 10 { return true }                              // 10.0.0.0/8 RFC1918
-    if a == 100 && (b >= 64 && b <= 127) { return true }    // 100.64.0.0/10 CGNAT + 100.100.100.200
-    if a == 169 && b == 254 { return true }                 // 169.254.0.0/16 link-local + AWS/GCP/ECS metadata
-    if a == 172 && (b >= 16 && b <= 31) { return true }     // 172.16.0.0/12 RFC1918
-    if a == 192 && b == 168 { return true }                 // 192.168.0.0/16 RFC1918
-    if a >= 224 { return true }                             // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+    if a == 0 { return true }
+    if a == 127 { return !allowLoopback }
+    if a == 10 { return true }
+    if a == 100 && (b >= 64 && b <= 127) { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 172 && (b >= 16 && b <= 31) { return true }
+    if a == 192 && b == 168 { return true }
+    if a >= 224 { return true }
     return false
 }
 
-/// Checks whether a resolved `sockaddr` points to a forbidden private/metadata/loopback IP.
 private func isForbiddenSockaddr(_ sa: UnsafePointer<sockaddr>, allowLoopback: Bool) -> Bool {
     switch Int32(sa.pointee.sa_family) {
     case AF_INET:
@@ -312,22 +279,16 @@ private func isForbiddenSockaddr(_ sa: UnsafePointer<sockaddr>, allowLoopback: B
         return sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
             let bytes: [UInt8] = withUnsafeBytes(of: sin6.pointee.sin6_addr) { Array($0) }
             guard bytes.count == 16 else { return true }
-            // Unspecified ::
             if bytes.allSatisfy({ $0 == 0 }) { return true }
-            // Loopback ::1
             if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
                 return !allowLoopback
             }
-            // IPv4-mapped ::ffff:a.b.c.d
             if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
                 let ip4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
                 return isForbiddenIPv4(ip4, allowLoopback: allowLoopback)
             }
-            // Unique local fc00::/7 (includes fd00:ec2::254 AWS IPv6 metadata)
             if (bytes[0] & 0xFE) == 0xFC { return true }
-            // Link-local fe80::/10
             if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
-            // Multicast ff00::/8
             if bytes[0] == 0xFF { return true }
             return false
         }
@@ -336,7 +297,6 @@ private func isForbiddenSockaddr(_ sa: UnsafePointer<sockaddr>, allowLoopback: B
     }
 }
 
-/// Resolves `host` via `getaddrinfo` and confirms EVERY returned IP is safe (prevents DNS-rebinding SSRF).
 private func validateHostDNSAgainstSSRF(host: String, port: Int, allowLoopback: Bool) -> Bool {
     var hints = addrinfo()
     hints.ai_family = AF_UNSPEC
@@ -376,8 +336,6 @@ private func splitHostPort(_ authority: String, defaultPort: Int) -> (host: Stri
     }
     return (trimmed, defaultPort)
 }
-
-// MARK: - Socket & Transport I/O Helpers
 
 private func writeAllFD(_ fd: Int32, data: Data) -> Bool {
     data.withUnsafeBytes { raw in
@@ -553,8 +511,6 @@ private func readAndDecodeChunkedBody(transport: ClientTransport, buffer raw: in
     return out
 }
 
-// MARK: - Byte-Level Secret Scrubbing (Chunk-Boundary Safe)
-
 private func replaceBytes(_ data: Data, target: Data, replacement: Data) -> Data {
     guard !target.isEmpty, data.count >= target.count, data.range(of: target) != nil else {
         return data
@@ -573,8 +529,6 @@ private func replaceBytes(_ data: Data, target: Data, replacement: Data) -> Data
     }
     return out
 }
-
-// MARK: - Streaming Upstream Bridge (Redirect-Blocked + Chunk-Overlap Scrubbed)
 
 private final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private final class TaskState: @unchecked Sendable {
@@ -607,7 +561,7 @@ private final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unch
     private override init() {
         super.init()
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.connectionProxyDictionary = [:] // Never recurse through system HTTP_PROXY
+        cfg.connectionProxyDictionary = [:]
         cfg.httpShouldSetCookies = false
         cfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         cfg.httpMaximumConnectionsPerHost = 16
@@ -647,9 +601,6 @@ private final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unch
         return tasks.removeValue(forKey: taskID)
     }
 
-    /// SECURITY: NEVER follow HTTP 301/302/307/308 redirects automatically!
-    /// Otherwise `URLSession` could forward custom secret headers (`x-api-key`, `x-goog-api-key`)
-    /// to an untrusted redirect target or internal/metadata IP bypassing the allowlist.
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -718,8 +669,6 @@ private final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unch
             return
         }
 
-        // Combine prior overlap tail + new chunk, scrub byte-level across the seam,
-        // hold back the last (maxSecretLen - 1) bytes for the next seam, and flush the safe prefix!
         var combined = st.pendingTail
         combined.append(data)
         for pair in st.scrubPairs {
@@ -770,8 +719,6 @@ private final class UpstreamSessionPool: NSObject, URLSessionDataDelegate, @unch
     }
 }
 
-// MARK: - TCP Tunnel for Passthrough HTTPS CONNECT (SSRF-Filtered + Non-Blocking poll Relay)
-
 private enum UpstreamConnectResult {
     case connected(Int32)
     case ssrfBlocked
@@ -787,7 +734,6 @@ private func openUpstreamTCP(host: String, port: Int, allowLoopback: Bool, timeo
     guard rc == 0, let first = res else { return .failed }
     defer { freeaddrinfo(first) }
 
-    // First validate ALL resolved addresses before touching connect() (prevents partial SSRF bypass)
     var check: UnsafeMutablePointer<addrinfo>? = first
     while let ai = check {
         if let sa = ai.pointee.ai_addr, isForbiddenSockaddr(sa, allowLoopback: allowLoopback) {
@@ -950,8 +896,6 @@ private func relayBidirectional(clientFD: Int32, upstreamFD: Int32, initialClien
     }
 }
 
-// MARK: - Core HTTP Request Pipeline (Shared by Plain HTTP, Base-URL & Selective-MITM Tunnels)
-
 private func executeProxiedHTTPRequest(
     req: ParsedHTTPRequest,
     snap: EffectiveSessionSnapshot,
@@ -971,7 +915,6 @@ private func executeProxiedHTTPRequest(
         return false
     }
 
-    // 1. Active phantom-token leak detection + host-bound substitution (including Basic Auth Base64!)
     var mutatedHeaders = req.headers
     var mutatedPath = targetPath
     var mutatedBody = req.body
@@ -982,7 +925,6 @@ private func executeProxiedHTTPRequest(
         uniqueKeysWithValues: snap.sessionSecrets.filter { !$0.phantomToken.isEmpty }.map { ($0.phantomToken, $0) }
     )
 
-    // Helper: check if any phantom token from THIS or ANOTHER session appears in a string
     func findPresentPhantoms(in text: String) -> [String] {
         guard text.contains("bbx_ph_") else { return [] }
         var found: [String] = []
@@ -992,7 +934,6 @@ private func executeProxiedHTTPRequest(
         return found
     }
 
-    // Also decode `Authorization: Basic <b64>` so `git` HTTPS auth (`x-access-token:bbx_ph_...`) is inspected & swapped!
     var decodedBasicIndices: [Int: String] = [:]
     for (idx, hdr) in mutatedHeaders.enumerated() where hdr.0.lowercased() == "authorization" {
         let parts = hdr.1.split(separator: " ", maxSplits: 1)
@@ -1018,7 +959,6 @@ private func executeProxiedHTTPRequest(
     }
 
     for tok in candidatePhantoms {
-        // Must belong to THIS session AND be permitted for THIS session AND target an allowed host
         guard let secret = ownSecretByPhantom[tok] else {
             let envName = snap.allKnownPhantoms[tok] ?? "SECRET"
             let reason = "Blocked cross-session \(envName) phantom token used by session \(snap.sessionId)"
@@ -1060,7 +1000,6 @@ private func executeProxiedHTTPRequest(
         scrubPairs.append((real: secret.realValue, phantom: tok))
     }
 
-    // 2. Enforce egress mode (after leak check so leak attempts are ALWAYS flagged even in offline mode!)
     if snap.egressMode == "offline" {
         state.record(sessionId: snap.sessionId, method: req.method, host: normHost, decision: "blocked", reason: "Offline mode")
         sendHTTPError(transport: transport, status: 403, title: "Forbidden", reasonHeader: "offline", body: "boo_box proxy: sandbox network is Offline\n")
@@ -1072,7 +1011,6 @@ private func executeProxiedHTTPRequest(
         return false
     }
 
-    // 3. Post-DNS SSRF check (allow loopback ONLY when explicitly requested via localhost/127.0.0.1 and !blockLocalNetwork)
     let explicitLoopback = isLoopbackHostname(normHost) && !snap.blockLocalNetwork
     if !validateHostDNSAgainstSSRF(host: normHost, port: targetPort, allowLoopback: explicitLoopback) {
         state.record(sessionId: snap.sessionId, method: req.method, host: normHost, decision: "blocked", reason: "SSRF private/local IP blocked")
@@ -1132,8 +1070,6 @@ private func executeProxiedHTTPRequest(
     )
 }
 
-// MARK: - Client Connection Handler
-
 private func handleProxyClient(clientFD: Int32, state: ProxyState, mitmManager: MITMManager?) {
     let rawTransport = RawFDTransport(fd: clientFD)
     var ownsRawClose = true
@@ -1181,7 +1117,6 @@ private func handleOuterProxyRequest(
     let proxyAuth = req.headers.first { $0.0.lowercased() == "proxy-authorization" }?.1
     var authenticatedSessionID = state.authenticateProxyAuthHeader(proxyAuth)
 
-    // Cryptographic Base-URL route: `/t/<proxyToken>/upstream/<host>/...` or `/t/<proxyToken>/upstream-http/...`
     var effectiveTarget = req.target
     if effectiveTarget.hasPrefix("/t/") {
         let afterPrefix = effectiveTarget.dropFirst(3)
@@ -1205,7 +1140,6 @@ private func handleOuterProxyRequest(
         }
     }
 
-    // Reject unauthenticated requests unconditionally (eliminates `"global"` & `/s/<sid>/` spoofing!)
     guard let sessionId = authenticatedSessionID, let snap = state.effectiveSnapshot(for: sessionId) else {
         let targetHost = normalizeHost(effectiveTarget)
         state.record(
@@ -1226,7 +1160,6 @@ private func handleOuterProxyRequest(
         return .close
     }
 
-    // 1. HTTPS CONNECT Tunnel (Selective Per-Host TLS MITM vs Passthrough)
     if req.method == "CONNECT" {
         let (host, port) = splitHostPort(effectiveTarget, defaultPort: 443)
         let normHost = normalizeHost(host)
@@ -1238,7 +1171,6 @@ private func handleOuterProxyRequest(
             return .close
         }
 
-        // Restrict external CONNECT strictly to port 443 (blocks SSH :22, Redis :6379, Postgres :5432 pivoting)
         if port != 443 && !explicitLoopback {
             state.record(sessionId: sessionId, method: "CONNECT", host: "\(normHost):\(port)", decision: "blocked", reason: "CONNECT port \(port) blocked (443 only)")
             sendHTTPError(transport: rawTransport, status: 403, title: "Forbidden", reasonHeader: "port-blocked", body: "boo_box proxy: CONNECT is restricted to port 443\n")
@@ -1257,7 +1189,6 @@ private func handleOuterProxyRequest(
             return .close
         }
 
-        // Selective Per-Host TLS MITM: terminate TLS ONLY when `normHost` is in this session's secret-bound `mitmHosts`!
         let shouldMITM = snap.selectiveMITMEnabled
             && mitmManager != nil
             && hostMatches(normHost, patterns: snap.mitmHosts)
@@ -1272,11 +1203,9 @@ private func handleOuterProxyRequest(
                 leftover.removeAll(keepingCapacity: false)
                 defer { tlsTransport.close() }
 
-                // Pin upstream target strictly to the authenticated CONNECT authority (no Host-header smuggling!)
                 let pinnedAuthority = (port == 443) ? normHost : "\(normHost):\(port)"
                 var tlsLeftover = Data()
                 while let innerReq = readHTTPRequest(transport: tlsTransport, leftover: &tlsLeftover, idleTimeoutMs: 30_000) {
-                    // Refresh live snapshot on each request so live Settings toggles take effect mid-tunnel!
                     guard let liveSnap = state.effectiveSnapshot(for: sessionId) else { break }
                     let innerPath: String
                     if innerReq.target.hasPrefix("/") {
@@ -1308,7 +1237,6 @@ private func handleOuterProxyRequest(
             }
         }
 
-        // Pure passthrough CONNECT tunnel (zero TLS inspection; SSRF-checked before connect!)
         switch openUpstreamTCP(host: host, port: port, allowLoopback: explicitLoopback) {
         case .ssrfBlocked:
             state.record(sessionId: sessionId, method: "CONNECT", host: normHost, decision: "blocked", reason: "SSRF private/local IP blocked")
@@ -1327,7 +1255,6 @@ private func handleOuterProxyRequest(
         }
     }
 
-    // 2. Base-URL reverse proxy (`/upstream/<host>/...` or `/upstream-http/<localhost>/...`) or Forward HTTP
     let upstreamScheme: String
     let targetHostPort: String
     let targetPath: String
@@ -1379,8 +1306,6 @@ private func handleOuterProxyRequest(
     )
     return keep ? .keepAlive : .close
 }
-
-// MARK: - Host Control Unix Socket (`0600`)
 
 private func startControlServer(
     socketPath: String,
@@ -1511,8 +1436,6 @@ private func startControlServer(
     }
 }
 
-// MARK: - Entry Point
-
 signal(SIGPIPE, SIG_IGN)
 signal(SIGHUP, SIG_IGN)
 _ = setsid()
@@ -1521,6 +1444,7 @@ let cliArgs = Array(CommandLine.arguments.dropFirst())
 var controlSocketPath = NSHomeDirectory() + "/boo_box/run/proxy-ctl.sock"
 var requestedPort: UInt16 = 0
 var vaultDirOverride: String? = nil
+var parentPID: pid_t = 0
 
 var idx = 0
 while idx < cliArgs.count {
@@ -1540,12 +1464,16 @@ while idx < cliArgs.count {
             idx += 1
             vaultDirOverride = cliArgs[idx]
         }
+    case "--parent-pid":
+        if idx + 1 < cliArgs.count, let parsed = Int32(cliArgs[idx + 1]), parsed > 1 {
+            idx += 1
+            parentPID = parsed
+        }
     default:
         break
     }
     idx += 1
 }
-
 let runDirPath = (controlSocketPath as NSString).deletingLastPathComponent
 let rootDirPath = (runDirPath as NSString).deletingLastPathComponent
 let vaultDirPath = vaultDirOverride ?? (rootDirPath as NSString).appendingPathComponent("vault")
@@ -1586,8 +1514,21 @@ let boundPort = UInt16(bigEndian: actualAddr.sin_port)
 
 let state = ProxyState()
 startControlServer(socketPath: controlSocketPath, boundPort: boundPort, state: state, mitmManager: mitmManager)
+private var parentExitSource: DispatchSourceProcess?
+if parentPID > 1 {
+    let src = DispatchSource.makeProcessSource(identifier: parentPID, eventMask: .exit, queue: DispatchQueue.global(qos: .utility))
+    src.setEventHandler {
+        unlink(controlSocketPath)
+        exit(0)
+    }
+    src.resume()
+    parentExitSource = src
+    if kill(parentPID, 0) != 0 && errno == ESRCH {
+        unlink(controlSocketPath)
+        exit(0)
+    }
+}
 
-// Announce bound port immediately for parent boo_box.app
 print("BOOBOX_PROXY_PORT=\(boundPort)")
 fflush(stdout)
 

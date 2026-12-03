@@ -1,14 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 
-# boobox-env — simple, sandboxed global toolchain store for boo_box (~/boo_box/env)
-#
-# Run ANY install script (curl | sh, npm i -g, bun add -g, uv tool install, go install,
-# cargo install, tar -xz, etc.) inside a Seatbelt sandbox where HOME=~/boo_box/env.
-# Everything downloads into ~/boo_box/env (real Mac files are kernel-denied), and every
-# directory containing executables under ~/boo_box/env is automatically discovered,
-# listed by directory path, and exposed on PATH across all sandbox sessions.
-
 resolve_python() {
     for py in /Library/Developer/CommandLineTools/usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
         if [ -x "$py" ]; then
@@ -177,7 +169,6 @@ build_installer_path() {
     if [ -n "$discovered" ]; then
         parts="$discovered:$parts"
     fi
-    # Include host read-only toolchains (fnm/nvm Node, bun, uv, homebrew, CLT) so curl/npm/bun/uv/tar/clang work in scripts
     for fnm_root in "$REAL_HOME/.local/share/fnm/node-versions" "$REAL_HOME/Library/Application Support/fnm/node-versions"; do
         if [ -d "$fnm_root" ]; then
             local latest_fnm
@@ -203,7 +194,6 @@ write_installer_sbpl() {
 (version 1)
 (allow default)
 
-;; Isolate installer script strictly to $ENV_ROOT (cannot read or write Desktop, Documents, ~/.ssh, or real repos)
 (deny file-read*
     (subpath "/Users")
     (subpath "/private/tmp")
@@ -262,7 +252,7 @@ EOF
 }
 
 run_in_env_sandbox() {
-    local mode="$1"  # "script" or "shell"
+    local mode="$1"
     shift || true
     ensure_layout
 
@@ -316,8 +306,6 @@ run_in_env_sandbox() {
 
     cd "$ENV_ROOT"
 
-    # If already inside a boo_box Seatbelt sandbox, run directly with HOME=$ENV_ROOT
-    # (Seatbelt doesn't allow nested sandbox-exec and already seals the rest of the Mac).
     if [ "${BOOBOX_MODE:-}" = "mac_sandbox" ]; then
         if [ "$mode" = "shell" ]; then
             exec /usr/bin/env -i "${env_args[@]}" BOOBOX_MODE="mac_sandbox" /bin/zsh -i

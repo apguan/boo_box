@@ -18,7 +18,6 @@ struct CommandPaletteItem: Identifiable {
     let kind: Kind
 }
 
-/// Keyboard-first Command Palette / Quick Switcher (`⌘K`) for jumping across open sessions,
 @MainActor
 private final class CommandPaletteState: ObservableObject {
     @Published var query = ""
@@ -260,7 +259,6 @@ struct CommandPaletteOverlay: View {
     private func buildAllItems() -> [CommandPaletteItem] {
         var items: [CommandPaletteItem] = []
 
-        // 1. Open sessions
         for (idx, sess) in store.sessions.enumerated() {
             let color: Color = sess.mode.isRawHost
                 ? Color(red: 1.0, green: 0.42, blue: 0.38)
@@ -280,7 +278,6 @@ struct CommandPaletteOverlay: View {
             ))
         }
 
-        // 2. Quick actions
         let actions: [(String, String, String, Color, String?, () -> Void)] = [
             ("New Session", "Create a new isolated sandbox tab", "plus.square", Color(red: 0.25, green: 0.84, blue: 0.72), "⌘T", { store.newSession(mode: .sandbox) }),
             ("New Scratch Sandbox", "Create an empty scratch macOS sandbox", "sparkles", Color(red: 0.25, green: 0.84, blue: 0.72), nil, { store.newScratchSession() }),
@@ -320,7 +317,6 @@ struct CommandPaletteOverlay: View {
             ))
         }
 
-        // 3. Past saved sessions
         for saved in store.savedMacSessions {
             items.append(CommandPaletteItem(
                 id: "saved-\(saved.id.uuidString)",
@@ -338,9 +334,6 @@ struct CommandPaletteOverlay: View {
     }
 }
 
-/// Native AppKit search field that claims `window.makeFirstResponder` immediately on mount
-/// (preventing the sidebar search field or Metal terminal view from stealing focus) and
-/// intercepts ↑ / ↓ / ↵ / Esc directly inside the field editor.
 private struct CommandPaletteSearchField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String

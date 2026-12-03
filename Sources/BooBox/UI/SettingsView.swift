@@ -41,7 +41,6 @@ struct SettingsView: View {
     @ObservedObject private var nav = SettingsNavState.shared
     var body: some View {
         HStack(spacing: 0) {
-            // Left navigation rail
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 7) {
                     Image(systemName: "lock.shield.fill")
@@ -142,8 +141,6 @@ struct SettingsView: View {
         .frame(width: 760, height: 560)
     }
 }
-
-// MARK: - General Tab
 
 private struct GeneralSettingsTab: View {
     @ObservedObject var configManager: BooBoxConfigManager
@@ -421,8 +418,6 @@ private struct GeneralSettingsTab: View {
     }
 }
 
-// MARK: - Secrets & Network Tab (Host Vault + boobox-proxy Sidecar)
-
 @MainActor
 private final class SecretsNetworkViewState: ObservableObject {
     @Published var newEnvVar = ""
@@ -456,7 +451,6 @@ private struct SecretsNetworkSettingsTab: View {
                     subtitle: "Keep your real API keys on your Mac while sandboxes only see temporary fake tokens."
                 )
 
-                // 1. Internet Access
                 SettingsCard(title: "Internet Access") {
                     VStack(alignment: .leading, spacing: 11) {
                         Picker("", selection: $configManager.config.secretsNetwork.egressMode) {
@@ -514,7 +508,6 @@ private struct SecretsNetworkSettingsTab: View {
 
                         Divider()
 
-                        // Optional Mac Go CLI local cert row
                         HStack(alignment: .top, spacing: 10) {
                             Circle()
                                 .fill(state.keychainCATrusted ? mintAccent : Color.secondary.opacity(0.45))
@@ -544,7 +537,6 @@ private struct SecretsNetworkSettingsTab: View {
                             }
                         }
 
-                        // Collapsible advanced proxy controls
                         Button {
                             state.showAdvancedProxy.toggle()
                         } label: {
@@ -593,7 +585,6 @@ private struct SecretsNetworkSettingsTab: View {
                     }
                 }
 
-                // 3. Saved Keys
                 SettingsCard(title: "Saved Keys") {
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(alignment: .top, spacing: 10) {
@@ -737,7 +728,6 @@ private struct SecretsNetworkSettingsTab: View {
                     }
                 }
 
-                // 3. Live Egress Audit Log
                 SettingsCard(title: "Live Egress Activity") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
@@ -957,8 +947,6 @@ private struct SecretsNetworkSettingsTab: View {
     }
 }
 
-// MARK: - 1-Click Host Credential Import Sheet
-
 @MainActor
 private final class HostCredentialImportState: ObservableObject {
     @Published var isScanning = true
@@ -1126,7 +1114,6 @@ struct HostCredentialImportSheet: View {
             DispatchQueue.main.async {
                 state.items = found
                 state.keychainCATrusted = kcTrusted
-                // Pre-select all discovered credentials not yet in Vault (or all if re-importing)
                 let fresh = found.filter { !$0.alreadyInVault }.map(\.id)
                 state.selectedIDs = Set(fresh.isEmpty ? found.map(\.id) : fresh)
                 state.isScanning = false
@@ -1135,14 +1122,11 @@ struct HostCredentialImportSheet: View {
     }
 }
 
-// MARK: - Private Linux MicroVM Tab
-
 @MainActor
 private final class PrivateVMUIState: ObservableObject {
     @Published var showGeneratedScript = false
 }
 
-/// Shared live Dockerfile inspection preview used by Settings → Private VM and Per-VM Configuration.
 struct DockerfileInspectionPreview: View {
     let parsed: ParsedDockerfile
     let autoDetected: Bool
@@ -1487,8 +1471,6 @@ private struct PrivateVMSettingsTab: View {
     }
 }
 
-// MARK: - Ephemeral Box Setup Tab
-
 @MainActor
 private final class SetupInputState: ObservableObject {
     @Published var newEnvKey = ""
@@ -1574,7 +1556,6 @@ private struct EphemeralSetupSettingsTab: View {
                                 }
                             }
                         }
-                        // New KEY = VALUE entry row
                         HStack(spacing: 6) {
                             TextField("NAME", text: $input.newEnvKey)
                                 .textFieldStyle(.roundedBorder)
@@ -1729,10 +1710,6 @@ private struct EnvVarRowView: View {
     }
 }
 
-
-// MARK: - Sandbox Access Tab
-
-// MARK: - Global Env Tab
 
 @MainActor
 private final class GlobalEnvViewState: ObservableObject {
@@ -2090,7 +2067,6 @@ private struct SandboxAccessSettingsTab: View {
                     subtitle: "Sandboxes let agents install packages and run tools freely while keeping your real Mac files, repos, and SSH keys locked down."
                 )
 
-                // 1. Day-to-Day Defaults (Simple & Calm)
                 SettingsCard(title: "Day-to-Day Sandbox Defaults") {
                     VStack(alignment: .leading, spacing: 11) {
                         HStack(alignment: .top, spacing: 9) {
@@ -2151,7 +2127,6 @@ private struct SandboxAccessSettingsTab: View {
                     }
                 }
 
-                // 2. Blocked Paths (User Deny List)
                 SettingsCard(title: "Blocked Paths (Deny List)") {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Block specific binaries, apps, or folders inside macOS Sandboxes. Always overrides system defaults, inherited $PATH, and custom rules. Applies to new tabs, splits, and restarted sandboxes.")
@@ -2250,7 +2225,6 @@ private struct SandboxAccessSettingsTab: View {
                     }
                 }
 
-                // 2. Host Integration & Local Services
                 SettingsCard(title: "Host Integration & Local Services") {
                     VStack(alignment: .leading, spacing: 11) {
                         SettingsToggleRow(
@@ -2319,7 +2293,6 @@ private struct SandboxAccessSettingsTab: View {
                     }
                 }
 
-                // 3. Collapsed Advanced: Custom Paths & Built-in Toolchains
                 SettingsCard(title: "Advanced: Custom Paths & Binaries") {
                     VStack(alignment: .leading, spacing: 10) {
                         Button {
@@ -2343,9 +2316,23 @@ private struct SandboxAccessSettingsTab: View {
                         if input.showAdvancedPaths {
                             Divider()
                             if configManager.config.sandboxAccess.inheritHostPath {
-                                Text("Inherited read-only Mac $PATH directories (click Block to deny any):")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                HStack {
+                                    Text("Inherited read-only Mac $PATH directories (click Block to deny any):")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button {
+                                        refreshDiscoveredHostPaths(forceRefresh: true)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "arrow.clockwise").font(.system(size: 9.5))
+                                            Text("Refresh").font(.system(size: 10))
+                                        }
+                                    }
+                                    .buttonStyle(.borderless)
                                     .foregroundStyle(.secondary)
+                                    .help("Re-scan your Mac login shell $PATH for newly installed tools")
+                                }
                                 if input.discoveredHostPathDirs.isEmpty {
                                     Text("Loading inherited $PATH directories…")
                                         .font(.system(size: 10.5))
@@ -2510,12 +2497,18 @@ private struct SandboxAccessSettingsTab: View {
         return path
     }
 
-    private func refreshDiscoveredHostPaths() {
+    private func refreshDiscoveredHostPaths(forceRefresh: Bool = false) {
         let cfg = configManager.config
         DispatchQueue.global(qos: .utility).async {
+            if forceRefresh {
+                MacOSSandboxManager.shared.refreshHostLoginPath()
+            }
             let dirs = MacOSSandboxManager.shared.discoveredSafeHostToolchains(config: cfg).pathDirs
             DispatchQueue.main.async {
                 input.discoveredHostPathDirs = dirs
+                if forceRefresh {
+                    BooBoxConfigManager.shared.onSyncLiveEnv?()
+                }
             }
         }
     }
@@ -2593,8 +2586,6 @@ private struct SandboxAccessSettingsTab: View {
         }
     }
 }
-
-// MARK: - Shared Package Cache Tab
 
 private struct PackageCacheSettingsTab: View {
     @ObservedObject var configManager: BooBoxConfigManager
@@ -2733,8 +2724,6 @@ private struct CacheEcosystemToggle: View {
     }
 }
 
-// MARK: - Themes Tab (Live Ghostty Theme Switcher)
-
 private enum ThemeFilter: String, CaseIterable, Identifiable {
     case popular = "Popular"
     case all = "All"
@@ -2777,7 +2766,6 @@ private struct ThemesSettingsTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top bar: header + search + filter
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline) {
                     SettingsHeader(
@@ -2843,7 +2831,6 @@ private struct ThemesSettingsTab: View {
 
             Divider()
 
-            // Theme preview cards
             ScrollView {
                 LazyVGrid(
                     columns: [
@@ -2873,7 +2860,6 @@ private struct ThemesSettingsTab: View {
 
             Divider()
 
-            // Typography & Opacity bar
             HStack(spacing: 20) {
                 HStack(spacing: 8) {
                     Text("Font Size")
@@ -3050,8 +3036,6 @@ private struct ThemePreviewCard: View {
     }
 }
 
-// MARK: - Shared UI Helpers
-
 struct SettingsHeader: View {
     let title: String
     let subtitle: String
@@ -3150,7 +3134,6 @@ private struct CodeEditorBox: View {
     }
 }
 
-/// Simple wrapping horizontal flow layout for package/env chips.
 struct FlowChipLayout: Layout {
     var spacing: CGFloat = 6
 

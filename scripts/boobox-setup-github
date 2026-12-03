@@ -1,20 +1,4 @@
 #!/bin/bash
-# boobox-setup-github: One-time reproducible Git + GitHub setup for all boo_box sandboxes.
-#
-# Zero plaintext tokens in config.json! Stores GH_TOKEN inside boo_box's host-only vault
-# (`~/boo_box/vault/connections.json`, mode 0700/0600, kernel-denied by Seatbelt), configures
-# host ~/.gitconfig (`user.name`, `user.email`, `gh auth setup-git`), enables
-# `allowHostGitConfig` + `shareGHConfig`, and triggers live reload on any running boo_box.app
-# so already-open tabs pick up GH_TOKEN immediately on the very next command.
-#
-# Usage:
-#   boo setup-github                 Interactive setup (reuses host `gh` OAuth or prompts for PAT)
-#   boo setup-github --from-gh       Non-interactive: import active host `gh` OAuth token into vault
-#   boo setup-github --token <pat>   Non-interactive: store explicit fine-grained PAT in vault
-#   boo setup-github --name "..." --email "..."   Set git identity explicitly
-#   boo setup-github --status        Show current GitHub sandbox setup status (never prints token)
-#   boo setup-github --remove        Delete GitHub token from host vault & disable connection
-
 set -euo pipefail
 
 CONFIG_DIR="$HOME/boo_box"
@@ -148,7 +132,6 @@ PY
   exit 0
 fi
 
-# Resolve token cleanly (never echoed!)
 TOKEN=""
 LABEL=""
 
@@ -193,7 +176,6 @@ if [ -z "$TOKEN" ]; then
   exit 1
 fi
 
-# Resolve GitHub login / name / email via GitHub API (best-effort)
 if command -v curl >/dev/null 2>&1; then
   USER_JSON="$(curl -fsSL --max-time 6 -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/user 2>/dev/null || true)"
   if [ -n "$USER_JSON" ]; then
@@ -203,7 +185,6 @@ if command -v curl >/dev/null 2>&1; then
   fi
 fi
 
-# Configure host ~/.gitconfig identity & gh credential helper (idempotent)
 CUR_NAME="$(git config --global --get user.name 2>/dev/null || true)"
 CUR_EMAIL="$(git config --global --get user.email 2>/dev/null || true)"
 FINAL_NAME="${GIT_NAME_ARG:-${CUR_NAME:-${API_NAME:-}}}"
@@ -227,7 +208,6 @@ for GH_HOST in "https://github.com" "https://gist.github.com"; do
   git config --global --add "credential.${GH_HOST}.helper" "$HELPER_CMD"
 done
 
-# Store token inside Seatbelt-denied host vault (0700/0600) — NEVER in config.json!
 mkdir -p "$VAULT_DIR"
 chmod 700 "$VAULT_DIR"
 BOOBOX_GH_TOKEN="$TOKEN" python3 - "$VAULT_FILE" "$CONFIG_FILE" "$LABEL" <<'PY'
@@ -265,7 +245,6 @@ if label:
     entry["accountLabel"] = label
 accounts.insert(0, entry)
 conns["accounts"] = accounts
-# Clean up any legacy plaintext GH_TOKEN/GITHUB_TOKEN from ephemeralSetup.envVars
 eph = cfg.get("ephemeralSetup")
 if isinstance(eph, dict) and isinstance(eph.get("envVars"), list):
     eph["envVars"] = [e for e in eph["envVars"] if e.get("key") not in ("GH_TOKEN", "GITHUB_TOKEN")]

@@ -36,13 +36,10 @@ struct SidebarView: View {
         .background {
             ZStack {
                 VisualEffectBackground(material: .sidebar, blendingMode: .behindWindow)
-                // Subtle tint marrying the macOS glass sidebar to the active Ghostty theme
                 Color(nsColor: store.themeBackground).opacity(0.42)
             }
         }
     }
-
-    // MARK: - Top Draggable Header (Traffic-light aware)
 
     private var topTitleHeader: some View {
         ZStack {
@@ -50,7 +47,6 @@ struct SidebarView: View {
 
             HStack(spacing: 6) {
                 if store.sidebarPosition == .left {
-                    // Clear space for native macOS traffic lights floating in top-left
                     Spacer().frame(width: 68)
                 } else {
                     Text("boo_box")
@@ -73,8 +69,6 @@ struct SidebarView: View {
         .frame(height: 38)
     }
 
-    // MARK: - Unified Split Action Button (+ New Session | ▾)
-
     private var launchControls: some View {
         NewSessionSplitButton(
             onNewSandbox: { store.newSession(mode: .sandbox) },
@@ -87,8 +81,6 @@ struct SidebarView: View {
         .padding(.top, 2)
         .padding(.bottom, 8)
     }
-
-    // MARK: - Live Session Search
 
     private var searchBar: some View {
         HStack(spacing: 6) {
@@ -178,7 +170,6 @@ struct SidebarView: View {
         .padding(.top, topPadding)
         .padding(.bottom, 2)
     }
-    // MARK: - Session List
 
     private var sessionList: some View {
         let visibleSessions = store.filteredSessions
@@ -297,8 +288,6 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: - Minimal Footer
-
     private var footerBar: some View {
         HStack(spacing: 6) {
             VStack(alignment: .leading, spacing: 1) {
@@ -403,7 +392,6 @@ private struct SessionRowView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            // Refined leading selection indicator
             Capsule()
                 .fill(isSelected ? accentColor : Color.clear)
                 .frame(width: 2.5, height: 18)
@@ -488,8 +476,6 @@ private struct SessionRowView: View {
                                 .background(Capsule().fill(accentColor.opacity(0.14)))
                         }
 
-                        // Fixed-width trailing trigger: never slides inward or covers the session title;
-                        // opens an outward popover menu extending away from the sidebar.
                         ZStack {
                             if local.isHovered || local.showingActions {
                                 Button {

@@ -19,19 +19,6 @@
 #include <termios.h>
 #include <unistd.h>
 
-/*
- * sbox-init: Minimal PID 1 + AF_VSOCK multi-PTY daemon for boo_box microVMs.
- *
- * Protocol on AF_VSOCK port 5123 (one connection per terminal pane / split):
- *   1. Host sends 1-line handshake terminated by '\n':
- *        "COLS=<u16> ROWS=<u16> TERM=<str> CWD=<str>\n"
- *   2. Bidirectional framed binary stream:
- *        [type: u8][len: u32 big-endian][payload: len bytes]
- *      Types:
- *        0x01 DATA   - raw PTY bytes (host -> guest stdin, guest stdout -> host)
- *        0x02 RESIZE - 4 bytes: [rows: u16 BE][cols: u16 BE] (host -> guest)
- *        0x03 EXIT   - 1 byte:  [exit_code: u8] (guest -> host)
- */
 #define PTY_VSOCK_PORT      5123
 #define FWD_VSOCK_PORT      5124
 #define PROXY_VSOCK_PORT    5125
@@ -148,7 +135,6 @@ static void handle_pty_session(int vsock_fd) {
     }
 
     if (child == 0) {
-        /* Inside child shell process */
         close(vsock_fd);
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
@@ -183,7 +169,6 @@ static void handle_pty_session(int vsock_fd) {
         _exit(127);
     }
 
-    /* Relay loop between vsock_fd and master_fd */
     struct pollfd pfds[2];
     pfds[0].fd = master_fd;
     pfds[0].events = POLLIN;
@@ -200,7 +185,6 @@ static void handle_pty_session(int vsock_fd) {
             break;
         }
 
-        /* PTY -> host */
         if (pfds[0].revents & POLLIN) {
             ssize_t n = read(master_fd, buf, sizeof(buf));
             if (n > 0) {
@@ -214,7 +198,6 @@ static void handle_pty_session(int vsock_fd) {
             }
         }
         if (pfds[0].revents & (POLLHUP | POLLERR)) {
-            /* Drain any remaining bytes from PTY before exit */
             ssize_t n;
             while ((n = read(master_fd, buf, sizeof(buf))) > 0) {
                 if (send_frame(vsock_fd, MSG_DATA, buf, (uint32_t)n) < 0) break;
@@ -223,7 +206,6 @@ static void handle_pty_session(int vsock_fd) {
             break;
         }
 
-        /* Host -> PTY */
         if (pfds[1].revents & POLLIN) {
             uint8_t hdr[5];
             ssize_t hn = read_all(vsock_fd, hdr, 5);
@@ -266,7 +248,6 @@ static void handle_pty_session(int vsock_fd) {
                 ioctl(master_fd, TIOCSWINSZ, &nws);
                 kill(-child, SIGWINCH);
             } else {
-                /* Skip unknown frame payload */
                 uint32_t rem = plen;
                 while (rem > 0) {
                     uint32_t chunk = rem > sizeof(buf) ? (uint32_t)sizeof(buf) : rem;
@@ -301,8 +282,6 @@ static void handle_pty_session(int vsock_fd) {
     close(vsock_fd);
 }
 
-/* ---------- vsock:5124 TCP Port Forwarder & Live Listening-Port Discovery ---------- */
-
 static int cmp_u16(const void *a, const void *b) {
     uint16_t pa = *(const uint16_t *)a;
     uint16_t pb = *(const uint16_t *)b;
@@ -313,7 +292,6 @@ static void scan_proc_net_tcp(const char *path, uint16_t *ports, size_t *count, 
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line[512];
-    /* Skip header */
     if (!fgets(line, sizeof(line), f)) {
         fclose(f);
         return;
@@ -326,13 +304,11 @@ static void scan_proc_net_tcp(const char *path, uint16_t *ports, size_t *count, 
         if (sscanf(line, " %u: %127s %127s %x", &sl, local_addr, rem_addr, &state) < 4) {
             continue;
         }
-        /* 0x0A == TCP_LISTEN */
         if (state != 0x0A) continue;
         char *colon = strrchr(local_addr, ':');
         if (!colon) continue;
         unsigned int port = 0;
         if (sscanf(colon + 1, "%x", &port) != 1 || port == 0 || port > 65535) continue;
-        /* Skip internal host-proxy loopback relay port so it never appears as a web preview pill */
         if (port == PROXY_GUEST_TCP_PORT) continue;
         int exists = 0;
         for (size_t i = 0; i < *count; i++) {
@@ -349,7 +325,6 @@ static void scan_proc_net_tcp(const char *path, uint16_t *ports, size_t *count, 
 }
 
 static int connect_guest_tcp(uint16_t port) {
-    /* Try IPv4 loopback first */
     int fd4 = socket(AF_INET, SOCK_STREAM, 0);
     if (fd4 >= 0) {
         struct sockaddr_in sa4;
@@ -362,7 +337,6 @@ static int connect_guest_tcp(uint16_t port) {
         }
         close(fd4);
     }
-    /* Fallback to IPv6 loopback (for Node/Vite/Bun servers bound only to ::1) */
     int fd6 = socket(AF_INET6, SOCK_STREAM, 0);
     if (fd6 >= 0) {
         struct sockaddr_in6 sa6;
@@ -519,10 +493,8 @@ static void bootstrap_guest_os(void) {
 
     (void)sethostname("boobox", 6);
 
-    /* Bring up loopback synchronously so 127.0.0.1:18080 proxy relay binds cleanly before BOOBOX_READY */
     (void)system("ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null");
 
-    /* Bring up eth0 DHCP asynchronously (NAT mode only; harmless no-op in Offline mode) */
     pid_t net_pid = fork();
     if (net_pid == 0) {
         int devnull = open("/dev/null", O_RDWR);
@@ -586,7 +558,6 @@ int main(void) {
             fwd_fd = -1;
         }
     }
-    /* Local guest TCP listener (127.0.0.1:18080) relayed to host boobox-proxy over vsock:5125 */
     int proxy_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (proxy_fd >= 0) {
         int one = 1;
@@ -602,7 +573,6 @@ int main(void) {
         }
     }
 
-    /* Announce readiness on hvc0 console for host observability */
     const char *ready_msg = "BOOBOX_READY\n";
     (void)write(1, ready_msg, strlen(ready_msg));
 

@@ -1,21 +1,11 @@
 import Darwin
 import Foundation
 
-// booboxd: Persistent detached PTY broker daemon for boo_box macOS Sandbox sessions.
-//
-// Keeps sandboxed Seatbelt shells & coding agents alive across boo_box.app quits, crashes,
-// and auto-updates, speaking the exact framed Unix socket protocol consumed by `boobox-attach`:
-//   Handshake line: "COLS=<u16> ROWS=<u16> TERM=<str> CWD=<str>\n"
-//   Framed messages: [type: u8][len: u32 BE][payload]
-//     0x01 DATA   - raw terminal bytes
-//     0x02 RESIZE - [rows: u16 BE][cols: u16 BE]
-//     0x03 EXIT   - [exit_code: u8]
-
 private let MSG_DATA: UInt8 = 0x01
 private let MSG_RESIZE: UInt8 = 0x02
 private let MSG_EXIT: UInt8 = 0x03
 
-private let RING_BUFFER_CAPACITY = 131_072 // 128 KiB scrollback replay per pane
+private let RING_BUFFER_CAPACITY = 131_072
 
 private func setCloseOnExec(_ fd: Int32) {
     let flags = fcntl(fd, F_GETFD, 0)
@@ -109,7 +99,7 @@ private func isExistingDaemonAlive(controlSocket: String) -> Bool {
     guard fd >= 0 else { return false }
     defer { close(fd) }
 
-    var tv = timeval(tv_sec: 0, tv_usec: 300_000) // 300ms timeout so hung old daemon never blocks startup
+    var tv = timeval(tv_sec: 0, tv_usec: 300_000)
     _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -145,8 +135,6 @@ private func processName(for pid: pid_t) -> String? {
     let name = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     return name.isEmpty ? nil : name
 }
-
-// MARK: - Managed PTY Pane
 
 private struct PaneStatusInfo: Codable, Sendable {
     let paneId: String
@@ -184,11 +172,8 @@ private final class ManagedPane: @unchecked Sendable {
         self.sessionId = sessionId
         self.socketPath = socketPath
 
-        // Prepare pure-C strings BEFORE forkpty() so the child branch calls ONLY async-signal-safe syscalls.
         let shPath = strdup("/bin/sh")
         let dashC = strdup("-c")
-        // Prefix with `exec ` so /bin/sh replaces itself directly with the target command;
-        // the shell/sandbox inherits childPID as its process group leader for exact tcgetpgrp() busy detection.
         let execCmd = command.hasPrefix("exec ") ? command : "exec " + command
         let cCmd = strdup(execCmd)
         let cCwd = strdup(cwd)
@@ -207,14 +192,12 @@ private final class ManagedPane: @unchecked Sendable {
             return nil
         }
         if pid == 0 {
-            // Child process: async-signal-safe syscalls ONLY!
             _ = chdir(cCwd)
             var argv: [UnsafeMutablePointer<CChar>?] = [shPath, dashC, cCmd, nil]
             execv(shPath, &argv)
             _exit(127)
         }
 
-        // Parent (daemon)
         setCloseOnExec(mfd)
         self.masterFD = mfd
         self.childPID = pid
@@ -245,11 +228,9 @@ private final class ManagedPane: @unchecked Sendable {
     }
 
     func start() {
-        // 1. Continuous PTY master reader: buffers scrollback + forwards to attached client
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.runMasterReadLoop()
         }
-        // 2. Per-pane attach socket accept loop (`boobox-attach` connects here)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.runAttachAcceptLoop()
         }
@@ -316,9 +297,6 @@ private final class ManagedPane: @unchecked Sendable {
         alive = false
         let cfd = activeClientFD
         activeClientFD = -1
-        // NEVER call close(masterFD) or close(listenFD) here while reader/accept threads hold them —
-        // on XNU that deadlocks close() in permanent uninterruptible sleep ('U'). Instead wake both
-        // poll() loops via wakePipe and terminate the child process group so each thread closes its own FD!
         signalWakePipeLocked()
         stateLock.unlock()
 
@@ -327,7 +305,6 @@ private final class ManagedPane: @unchecked Sendable {
             shutdown(cfd, SHUT_RDWR)
         }
 
-        // Terminate the entire process group cleanly (SIGHUP -> SIGTERM -> SIGKILL fallback)
         _ = Darwin.kill(-childPID, SIGHUP)
         _ = Darwin.kill(childPID, SIGHUP)
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15) { [childPID] in
@@ -382,7 +359,6 @@ private final class ManagedPane: @unchecked Sendable {
                 break
             }
             if n == 0 { break }
-            // Append to scrollback ring buffer & forward to attached client if any
             clientWriteLock.lock()
             stateLock.lock()
             if ringBuffer.count + n > RING_BUFFER_CAPACITY {
@@ -412,7 +388,6 @@ private final class ManagedPane: @unchecked Sendable {
             clientWriteLock.unlock()
         }
 
-        // Reap exited child process
         var rawStatus: Int32 = 0
         var finalCode: Int32 = 0
         stateLock.lock()
@@ -518,7 +493,6 @@ private final class ManagedPane: @unchecked Sendable {
     }
 
     private func handleAttachClient(_ cfd: Int32) {
-        // 1. Read handshake line ("COLS=120 ROWS=36 TERM=xterm-ghostty CWD=...\n")
         var lineBytes: [UInt8] = []
         var ch: UInt8 = 0
         while lineBytes.count < 1024 {
@@ -539,7 +513,6 @@ private final class ManagedPane: @unchecked Sendable {
             if tok.hasPrefix("ROWS="), let v = UInt16(tok.dropFirst(5)), v > 0 { rows = v }
         }
 
-        // 2. Apply initial window size, swap in as active client, and replay buffered scrollback atomically
         clientWriteLock.lock()
         stateLock.lock()
         let prevClient = activeClientFD
@@ -594,7 +567,6 @@ private final class ManagedPane: @unchecked Sendable {
             return
         }
 
-        // 3. Read framed client -> PTY master input & resize messages
         var hdr = [UInt8](repeating: 0, count: 5)
         var payloadBuf = [UInt8](repeating: 0, count: 16384)
         while true {
@@ -642,7 +614,6 @@ private final class ManagedPane: @unchecked Sendable {
                     }
                 }
             } else {
-                // Skip unknown frame payload cleanly
                 var remaining = payloadLen
                 var ok = true
                 while remaining > 0 {
@@ -657,12 +628,9 @@ private final class ManagedPane: @unchecked Sendable {
             }
         }
 
-        // Client disconnected (e.g. boo_box.app quit/update) -> detach WITHOUT killing the PTY child!
         detachClient(cfd)
     }
 }
-
-// MARK: - Daemon Registry & Control Server
 
 private struct ControlRequest: Decodable {
     let op: String
@@ -788,8 +756,6 @@ private final class DaemonState: @unchecked Sendable {
     }
 }
 
-// MARK: - Entry Point
-
 signal(SIGPIPE, SIG_IGN)
 signal(SIGHUP, SIG_IGN)
 _ = setsid()
@@ -817,12 +783,26 @@ try? fm.createDirectory(atPath: panesDir, withIntermediateDirectories: true)
 chmod(runDir, 0o700)
 chmod(panesDir, 0o700)
 
-// Single-instance check: exit cleanly if an active booboxd already serves booboxd.sock
+let lockFilePath = controlSocketPath + ".lock"
+let instanceLockFD = open(lockFilePath, O_CREAT | O_RDWR, 0o600)
+if instanceLockFD >= 0 {
+    setCloseOnExec(instanceLockFD)
+    if flock(instanceLockFD, LOCK_EX | LOCK_NB) != 0 {
+        close(instanceLockFD)
+        exit(0)
+    }
+}
+
+var parentPID: pid_t = 0
+let daemonArgs = Array(CommandLine.arguments.dropFirst())
+if let idx = daemonArgs.firstIndex(of: "--parent-pid"), idx + 1 < daemonArgs.count,
+   let parsed = Int32(daemonArgs[idx + 1]), parsed > 1 {
+    parentPID = parsed
+}
 if isExistingDaemonAlive(controlSocket: controlSocketPath) {
     exit(0)
 }
 
-// Clean stale pane sockets left behind from a prior crash
 if let stale = try? fm.contentsOfDirectory(atPath: panesDir) {
     for item in stale where item.hasSuffix(".sock") {
         unlink(panesDir + "/" + item)
@@ -838,7 +818,24 @@ try? "\(getpid())\n".write(toFile: pidFilePath, atomically: true, encoding: .utf
 
 private let state = DaemonState(panesDir: panesDir)
 
-// Idle reaper: exit cleanly after 15 minutes with zero live panes so booboxd never lingers unused
+private var parentExitSource: DispatchSourceProcess?
+if parentPID > 1 {
+    let src = DispatchSource.makeProcessSource(identifier: parentPID, eventMask: .exit, queue: DispatchQueue.global(qos: .utility))
+    src.setEventHandler {
+        state.killAll()
+        unlink(controlSocketPath)
+        unlink(pidFilePath)
+        exit(0)
+    }
+    src.resume()
+    parentExitSource = src
+    if kill(parentPID, 0) != 0 && errno == ESRCH {
+        state.killAll()
+        unlink(controlSocketPath)
+        unlink(pidFilePath)
+        exit(0)
+    }
+}
 DispatchQueue.global(qos: .background).async {
     while true {
         sleep(60)
@@ -850,7 +847,6 @@ DispatchQueue.global(qos: .background).async {
     }
 }
 
-// Handle each control client concurrently with bounded timeouts so no op can ever stall booboxd.sock
 @Sendable private func handleControlClient(_ clientFD: Int32) {
     defer { close(clientFD) }
     var tv = timeval(tv_sec: 2, tv_usec: 0)
@@ -934,7 +930,6 @@ DispatchQueue.global(qos: .background).async {
     }
 }
 
-// Accept control requests
 while true {
     let clientFD = accept(controlFD, nil, nil)
     if clientFD < 0 {

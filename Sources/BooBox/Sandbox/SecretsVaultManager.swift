@@ -20,15 +20,6 @@ struct ProxyAuditEventItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
-/// Manages host-only secret storage (`~/boo_box/vault/secrets.json`, `0700`/`0600`, Seatbelt-denied,
-/// Time Machine excluded + optional 1Password `op://`), the local Selective-MITM CA trust state,
-/// and the `boobox-proxy` (v2) sidecar process.
-///
-/// Security invariants:
-/// - Real secret bytes live ONLY in the Host Vault / 1Password / `boobox-proxy` host memory.
-/// - Every sandbox (macOS Seatbelt and Private Linux VM) gets its own unique cryptographic
-///   `proxyToken` AND unique per-session phantom tokens (`bbx_ph_...`), revoked on session close.
-/// - Base-URL routes authenticate cryptographically via `/t/<proxyToken>/upstream/<host>/...`.
 final class SecretsVaultManager: @unchecked Sendable {
     static let shared = SecretsVaultManager()
 
@@ -42,10 +33,8 @@ final class SecretsVaultManager: @unchecked Sendable {
     private var cachedCABundlePath: String?
     private var cachedCAFingerprint: String?
     private var cachedKeychainCATrust: (value: Bool, checkedAt: CFAbsoluteTime)?
-    /// Per-session unique phantom tokens: `sessionShortID -> [secretID: phantomToken]`.
     private var sessionPhantoms: [String: [UUID: String]] = [:]
     private var sessionProxyTokens: [String: String] = [:]
-    /// Remembers registered sessions so live Settings changes re-sync every open session automatically.
     private var registeredSessions: [String: (overrides: SandboxOverrideConfig, isLinuxVM: Bool)] = [:]
     private var onePasswordCache: [String: String] = [:]
     private let controlSocketPath: String
@@ -93,8 +82,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         stateLock.unlock()
         return fp
     }
-
-    // MARK: - Host-Only Vault Operations (~/boo_box/vault/secrets.json, 0700/0600, Seatbelt-denied)
 
     private var hostVaultDirURL: URL {
         BooBoxPaths.rootDirURL.appendingPathComponent("vault", isDirectory: true)
@@ -159,9 +146,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         try? writeSecretsVaultLocked(map)
     }
 
-    // MARK: - Opt-In Login Keychain CA Trust (for macOS Go & Native CLIs like gh, fly, stripe)
-
-    /// Fast, prompt-free check for whether `proxy-ca.crt` is currently trusted in the user's Login Keychain.
     func isLocalCATrustedInKeychain(forceRefresh: Bool = false) -> Bool {
         let certPath = caCertPath
         guard FileManager.default.fileExists(atPath: certPath) else { return false }
@@ -174,7 +158,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         }
         stateLock.unlock()
 
-        // `security verify-cert -c <ca.crt> -p ssl` returns 0 if and only if macOS Security.framework trusts the CA
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         proc.arguments = ["verify-cert", "-c", certPath, "-p", "ssl"]
@@ -195,8 +178,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         return trusted
     }
 
-    /// Prompts Touch ID / macOS login password once (no `sudo`) to trust `proxy-ca.crt` in the user's Login Keychain,
-    /// unlocking Selective MITM phantom tokens for macOS Go & Swift CLIs (`gh`, `fly`, `stripe`, `supabase`, `kubectl`).
     func trustLocalCAInLoginKeychain() throws {
         _ = startIfNeeded()
         let certPath = caCertPath
@@ -224,7 +205,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         syncPolicyToProxy()
     }
 
-    /// Removes `proxy-ca.crt` from the user's Login Keychain trust settings and deletes the cert entry.
     func removeLocalCAFromLoginKeychain() throws {
         let certPath = caCertPath
         let loginKeychain = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Keychains/login.keychain-db")
@@ -251,8 +231,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         stateLock.unlock()
         syncPolicyToProxy()
     }
-
-    // MARK: - 1Password Resolution
 
     private func resolveOnePasswordBinary() -> String? {
         for p in ["/opt/homebrew/bin/op", "/usr/local/bin/op", "/usr/bin/op"] {
@@ -296,11 +274,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         }
     }
 
-    func clearOnePasswordCache() {
-        stateLock.lock()
-        onePasswordCache.removeAll()
-        stateLock.unlock()
-    }
 
     private func resolveSecretValue(_ entry: VaultSecretEntry) -> String? {
         switch entry.source {
@@ -310,8 +283,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             return resolveOnePasswordValue(entry.onePasswordRef)
         }
     }
-
-    // MARK: - Sidecar Lifecycle (`boobox-proxy` v2)
 
     private func resolveProxyBinaryURL() -> URL? {
         let fm = FileManager.default
@@ -339,7 +310,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             return existing
         }
 
-        // Re-adopt an already-running v2 `boobox-proxy`; cleanly upgrade any older v1 proxy
         if let info = pingExistingProxy() {
             if info.version >= Self.requiredProxyVersion {
                 stateLock.lock()
@@ -352,7 +322,6 @@ final class SecretsVaultManager: @unchecked Sendable {
                 syncPolicyToProxy(blocking: true)
                 return info.port
             } else {
-                // Upgrade stale v1 proxy cleanly
                 if let req = try? JSONSerialization.data(withJSONObject: ["op": "shutdown"]) {
                     _ = sendControlCommand(req)
                 }
@@ -366,11 +335,16 @@ final class SecretsVaultManager: @unchecked Sendable {
         }
         let proc = Process()
         proc.executableURL = binURL
-        proc.arguments = [
+        var args = [
             "--control-socket", controlSocketPath,
             "--vault-dir", hostVaultDirURL.path,
             "--port", "0",
         ]
+        let customDir = ProcessInfo.processInfo.environment["BOOBOX_DATA_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let customDir, !customDir.isEmpty {
+            args.append(contentsOf: ["--parent-pid", String(getpid())])
+        }
+        proc.arguments = args
         let outPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
@@ -410,7 +384,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             _ = outPipe.fileHandleForReading.readDataToEndOfFile()
         }
 
-        // Wait briefly for control socket and fetch CA metadata via `ping`
         var pingInfo: (port: UInt16, version: Int, caCertPath: String?, caBundlePath: String?, caFingerprint: String?)? = nil
         for _ in 0..<20 {
             if let info = pingExistingProxy() {
@@ -470,9 +443,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         unlink(controlSocketPath)
     }
 
-    // MARK: - Policy & Per-Session Secret Sync to Sidecar
-
-    /// Unique per-session phantom token (`bbx_ph_<32hex>`), revoked automatically when `sessionShortID` unregisters.
     func phantomToken(for sessionShortID: String, secretID: UUID) -> String {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -503,9 +473,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         return raw.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Computes which secret-bound hosts are safe to Selective-MITM for this environment.
-    /// - Private Linux VMs ALWAYS trust `/etc/ssl/certs/ca-certificates.crt` (including Go CLIs), so all secret hosts qualify.
-    /// - macOS Sandboxes include Go-CLI hosts (`api.github.com`, `api.fly.io`, `api.stripe.com`, …) only once Login Keychain CA is trusted.
     func mitmEligibleHosts(for secrets: [VaultSecretEntry], isLinuxVM: Bool, keychainCATrusted: Bool) -> [String] {
         var out: [String] = []
         var seen = Set<String>()
@@ -568,13 +535,12 @@ final class SecretsVaultManager: @unchecked Sendable {
                 "allowedDomains": cfg.effectiveAllowlistDomains,
                 "selectiveMITMEnabled": cfg.selectiveMITMEnabled,
                 "mitmHosts": globalMitm,
-                "secrets": [[String: Any]](), // Per-session unique phantoms are registered per session below
+                "secrets": [[String: Any]](),
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload) {
                 _ = sendControlCommand(data)
             }
 
-            // Re-sync every currently registered live session so new secrets / MITM / Keychain CA changes apply live!
             stateLock.lock()
             let sessionsCopy = registeredSessions
             stateLock.unlock()
@@ -648,7 +614,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         _ = sendControlCommand(data)
     }
 
-    /// Pushes per-session network/secret overrides to `boobox-proxy` immediately (works on live sessions!).
     func updateSessionPolicy(
         for sessionShortID: String,
         overrides: SandboxOverrideConfig,
@@ -688,9 +653,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         }
     }
 
-    /// Computes sandbox-safe environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, CA env vars, unique
-    /// per-session phantom tokens, and authenticated `/t/<token>/upstream/...` Base-URL endpoints).
-    /// Real secret values NEVER enter sandboxes.
     func sandboxEnvironment(
         for sessionShortID: String,
         overrides: SandboxOverrideConfig = .default,
@@ -720,9 +682,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             env["BOOBOX_EGRESS_MODE"] = cfg.egressMode.rawValue
         }
 
-        // Stage public CA certs inside the sandbox's own `$HOME/.boobox-ca/` (0555/0444) so:
-        // 1. Even already-open persistent `booboxd` tabs with older Seatbelt profiles can read them immediately.
-        // 2. Host `~/boo_box/run/` stays 100% hidden from sandboxes.
         if cfg.selectiveMITMEnabled && !activeSecrets.isEmpty {
             let (effectiveBundle, effectiveCA) = stagePublicCAFilesIfNeeded(into: caDir)
             if let effectiveBundle {
@@ -743,8 +702,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             let envName = entry.envVar.trimmingCharacters(in: .whitespacesAndNewlines)
             let phantom = phantomToken(for: sessionShortID, secretID: entry.id)
 
-            // Skip injecting phantom for a Go-CLI-only secret on macOS if user has not trusted Login Keychain CA
-            // and there is no Base-URL fallback (except GH_TOKEN / GITHUB_TOKEN where `git` still benefits via github.com!).
             let isGitHub = (envName == "GH_TOKEN" || envName == "GITHUB_TOKEN")
             let allGoOnly = !entry.allowedHosts.isEmpty && entry.allowedHosts.allSatisfy {
                 SecretsNetworkConfig.macOSGoCLIHosts.contains($0.lowercased())
@@ -777,8 +734,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         return (env, port, phantomVars)
     }
 
-    /// Copies public `proxy-ca.crt` and `ca-bundle.pem` into `caDir` (inside the sandbox's own `$HOME/.boobox-ca/`),
-    /// skipping rewrites when size & mtime already match so repeated env syncs are ~0.05 ms.
     private func stagePublicCAFilesIfNeeded(into caDir: URL?) -> (bundlePath: String?, caPath: String?) {
         let fm = FileManager.default
         let srcBundle = caBundlePath
@@ -818,9 +773,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         return (outBundle, outCA)
     }
 
-    /// Computes Private Linux MicroVM proxy environment routed over `vsock:5125` (`127.0.0.1:18080` inside guest).
-    /// Because Linux Go/Node/Bun/Python/git/curl all trust `/etc/ssl/certs/ca-certificates.crt`, ALL active Vault
-    /// secrets (including `GH_TOKEN`, `NPM_TOKEN`, `FLY_API_TOKEN`, `STRIPE_API_KEY`, LLM keys) work with zero Keychain prompts!
     func vmProxyEnvironment(
         for vmSessionID: String,
         overrides: SandboxOverrideConfig = .default,
@@ -888,8 +840,6 @@ final class SecretsVaultManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - Live Audit Events
-
     func fetchAuditEvents(completion: @escaping @MainActor @Sendable ([ProxyAuditEventItem]) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             guard currentProxyPort != nil,
@@ -925,8 +875,6 @@ final class SecretsVaultManager: @unchecked Sendable {
             DispatchQueue.main.async { completion() }
         }
     }
-
-    // MARK: - Control Unix Socket Client
 
     private func sendControlCommand(_ json: Data) -> Data? {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
